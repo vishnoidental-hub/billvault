@@ -33,7 +33,7 @@ export const CURRENCIES = [
 export const SETTINGS_KEY = 'billvault_settings_v1';
 
 export const DEFAULT_SETTINGS = {
-  googleClientId: '',
+  googleClientId: '215765774431-hmbc2kjh6rhbkftogorg133ehs5jcbla.apps.googleusercontent.com',
   rootFolderName: 'Bills',
   currency: 'INR',
   theme: 'light',
