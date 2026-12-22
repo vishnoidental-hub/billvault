@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f766e" />
+  <meta name="description" content="BillVault — Store, organize, and search bills date-wise in your Google Drive." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>BillVault — Date-Wise Google Drive Bill Organizer</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <link rel="stylesheet" href="./css/styles.css" />
+  <!-- Google Identity Services for OAuth 2.0 Sign-In -->
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Desktop Sidebar -->
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div class="brand">
+        <img src="./icons/icon.svg" alt="BillVault" class="brand-icon" />
+        <div>
+          <div class="brand-title">BillVault</div>
+          <div class="brand-sub">Date-Wise Drive Vault</div>
+        </div>
+      </div>
+
+      <button class="primary-cta" id="sidebarAddBillBtn" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        Add New Bill
+      </button>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="overview" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+          Overview
+        </button>
+        <button class="nav-item" data-view="folders" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          Date Folders
+          <span class="nav-badge" id="navDateCount">0</span>
+        </button>
+        <button class="nav-item" data-view="bills" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+          All Bills
+          <span class="nav-badge" id="navBillCount">0</span>
+        </button>
+        <button class="nav-item" data-view="settings" type="button">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          Drive & Settings
+        </button>
+      </nav>
+
+      <div class="storage-card" id="sidebarStorageCard">
+        <!-- Populated dynamically -->
+      </div>
+    </aside>
+
+    <!-- Main Area -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <img src="./icons/icon.svg" alt="BillVault" class="mobile-brand-icon" />
+          <h1 class="page-title" id="topbarTitle">Overview</h1>
+        </div>
+        <div class="topbar-actions">
+          <span class="pill-badge local" id="topbarModePill" title="Current storage backend">Local Vault</span>
+          <button class="icon-btn" id="refreshBtn" type="button" title="Refresh bills" aria-label="Refresh bills">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+          <button class="icon-btn" id="themeToggleBtn" type="button" title="Toggle dark mode" aria-label="Toggle dark mode">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <main class="content-wrap" id="viewContainer">
+        <!-- Active view rendered here -->
+      </main>
+    </div>
+  </div>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="mobile-nav" aria-label="Mobile Navigation">
+    <button class="mobile-nav-btn active" data-view="overview" type="button">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+      Overview
+    </button>
+    <button class="mobile-nav-btn" data-view="folders" type="button">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+      Folders
+    </button>
+    <button class="mobile-fab" id="mobileAddBillBtn" type="button" aria-label="Add Bill">
+      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    </button>
+    <button class="mobile-nav-btn" data-view="bills" type="button">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+      Bills
+    </button>
+    <button class="mobile-nav-btn" data-view="settings" type="button">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      Drive
+    </button>
+  </nav>
+
+  <!-- Add / Edit Bill Modal -->
+  <div class="modal-backdrop" id="billFormModal" role="dialog" aria-modal="true" aria-labelledby="billModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 class="modal-title" id="billModalTitle">Add New Bill</h2>
+        <button class="icon-btn" id="closeBillModalBtn" type="button" aria-label="Close">✕</button>
+      </div>
+      <form id="billForm" class="modal-body">
+        <input type="hidden" id="billIdInput" />
+
+        <div class="form-grid">
+          <div class="form-field">
+            <label class="form-label" for="billDateInput">Bill Date *</label>
+            <input class="input" type="date" id="billDateInput" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="billCategoryInput">Category</label>
+            <select class="select" id="billCategoryInput"></select>
+          </div>
+
+          <div class="form-field full">
+            <div class="drive-path-preview" id="drivePathPreview">
+              <span>📁</span>
+              <span id="drivePathText">Bills/2026/12-December/2026-12-22</span>
+            </div>
+          </div>
+
+          <div class="form-field full">
+            <label class="form-label" for="billVendorInput">Vendor / Bill Title *</label>
+            <input class="input" type="text" id="billVendorInput" placeholder="e.g., FreshMart, Electricity Board, Pharmacy" required />
+          </div>
+
+          <div class="form-field">
+            <label class="form-label" for="billAmountInput">Amount *</label>
+            <input class="input tabular" type="number" id="billAmountInput" step="0.01" min="0" placeholder="0.00" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="billCurrencyInput">Currency</label>
+            <select class="select" id="billCurrencyInput"></select>
+          </div>
+
+          <div class="form-field full">
+            <label class="form-label" for="billNotesInput">Notes (optional)</label>
+            <textarea class="textarea" id="billNotesInput" placeholder="Invoice number, items purchased, warranty notes..."></textarea>
+          </div>
+
+          <div class="form-field full">
+            <label class="form-label">Bill Receipt Photo / PDF</label>
+            <div class="upload-zone" id="uploadDropZone">
+              <div style="font-size:13.5px;font-weight:600;">Drop bill photos or PDFs here</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">Supports JPG, PNG, WebP, SVG & PDF</div>
+              <div class="upload-actions">
+                <label class="btn btn-sm btn-primary" for="cameraFileInput">
+                  📷 Capture Photo
+                </label>
+                <label class="btn btn-sm" for="galleryFileInput">
+                  📎 Choose Files
+                </label>
+              </div>
+              <input type="file" id="cameraFileInput" accept="image/*" capture="environment" hidden />
+              <input type="file" id="galleryFileInput" accept="image/*,application/pdf" multiple hidden />
+            </div>
+            <div class="file-preview-list" id="formFilePreviewList"></div>
+          </div>
+        </div>
+
+        <div class="upload-progress-bar" id="billSaveProgress">
+          <span class="spinner"></span>
+          <span id="billSaveProgressText">Saving bill...</span>
+        </div>
+      </form>
+      <div class="modal-footer">
+        <button class="btn" id="cancelBillModalBtn" type="button">Cancel</button>
+        <button class="btn btn-primary" id="submitBillBtn" type="submit" form="billForm">Save Bill</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bill Detail & File Preview Modal -->
+  <div class="modal-backdrop" id="billDetailModal" role="dialog" aria-modal="true" aria-labelledby="detailModalTitle">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <div>
+          <h2 class="modal-title" id="detailModalTitle">Bill Details</h2>
+          <div id="detailFolderSubtitle" class="mono" style="font-size:12px;color:var(--text-muted);margin-top:2px;"></div>
+        </div>
+        <button class="icon-btn" id="closeDetailModalBtn" type="button" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body" id="billDetailBody">
+        <!-- Populated dynamically -->
+      </div>
+      <div class="modal-footer" id="billDetailFooter">
+        <!-- Populated dynamically -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
