@@ -1,26 +1,28 @@
-# BillVault — Date-Wise Google Drive Bill Organizer (PWA)
+# BillVault — Global Date-Wise Google Drive Bill Organizer (PWA)
 
-BillVault is a lightweight, privacy-first Progressive Web App (PWA) for storing, organizing, and searching your bills **date-wise** directly inside your own **Google Drive**.
+BillVault is a Progressive Web App (PWA) hosted on Vercel that connects **globally** to a single Google Drive account so every phone, tablet, or computer opens straight into your bills with **no Google Sign-In required on new devices**.
 
-## Features
+## How Global Google Drive Works
 
-- **Automatic Date-Wise Google Drive Folders**: Every bill is automatically organized into:
+- All Google Drive API calls run securely on Vercel Serverless Functions (`/api/*`) using environment variables stored in Vercel (never exposed in the browser or GitHub).
+- Every bill is automatically stored date-wise in:
   ```text
-  Bills/
-  └── 2026/
-      └── 12-December/
-          └── 2026-12-22/
-              ├── 2026-12-22_Vendor-Name_2450.50.jpg
-              └── 2026-12-22_Electric-Bill_3180.00.pdf
+  Bills/YYYY/MM-Month/YYYY-MM-DD/
+  └── 2026-12-22_Vendor-Name_450.00.jpg
   ```
-- **Camera Capture & Multi-File Uploads**: Snap receipt photos directly on mobile or drag-and-drop images and PDFs on desktop.
-- **Full Bill Details**: Record date, vendor/title, amount, currency (`INR`, `USD`, `EUR`, `GBP`, etc.), category, and notes.
-- **Smart Date Move**: Editing a bill's date automatically moves its attached files into the new Google Drive date folder.
-- **Interactive Dashboard & Date Explorer**: Monthly spending bar chart, category breakdown, Year → Month → Date folder tree, full-text search, filters, and CSV export.
-- **Zero Backend / Privacy-First**: Connects straight from your browser to Google Drive using the least-privilege `drive.file` OAuth 2.0 scope.
 
-## Deploying on Vercel
+## One-Time Setup on Vercel
 
-1. Push this repository to GitHub and import it at [vercel.com/new](https://vercel.com/new) (no build step required; `vercel.json` is preconfigured).
-2. Add your live `https://<your-app>.vercel.app` URL under **Authorized JavaScript origins** in Google Cloud Console.
-3. Open your live URL on desktop or phone, install as a PWA, and click **Sign in with Google Drive**.
+1. In **Google Cloud Console → Google Auth Platform → Clients → BillVault Web**, add under **Authorized redirect URIs**:
+   ```text
+   https://<your-app>.vercel.app/api/auth/callback
+   ```
+2. In **Vercel → Project Settings → Environment Variables**, add:
+   - `GOOGLE_CLIENT_ID`
+   - `GOOGLE_CLIENT_SECRET`
+   - *(Optional)* `DRIVE_ROOT_FOLDER` (default: `Bills`)
+   - *(Optional)* `APP_PIN` (optional clinic passcode, remembered per device)
+3. Redeploy on Vercel.
+4. Visit `https://<your-app>.vercel.app/api/auth/start` **once**, sign in with your Google Drive account, and copy the displayed `GOOGLE_REFRESH_TOKEN`.
+5. Add `GOOGLE_REFRESH_TOKEN` to **Vercel → Settings → Environment Variables** and click **Redeploy**.
+6. *(Recommended)* In **Google Cloud Console → Google Auth Platform → Audience**, click **Publish App** so the refresh token never expires after 7 days.

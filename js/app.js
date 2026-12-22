@@ -1,4 +1,4 @@
-// BillVault Main Application Controller (Pure Google Drive Mode)
+// BillVault Main Application Controller — Global Auto-Connected Google Drive Mode
 import {
   CATEGORIES,
   CURRENCIES,
@@ -19,25 +19,22 @@ import { renderMonthlyChart, renderCategoryBreakdown } from './ui-charts.js';
 const state = {
   settings: loadSettings(),
   view: 'overview', // 'overview' | 'folders' | 'bills' | 'settings'
+  loading: true,
   selectedChartYear: String(new Date().getFullYear()),
-  // Date Explorer selection
   folderSelection: { year: null, month: null, date: null },
   expandedYears: new Set([String(new Date().getFullYear())]),
   expandedMonths: new Set(),
-  // All Bills filters
   filters: {
     query: '',
     category: 'all',
     month: 'all',
     sort: 'date-desc'
   },
-  // Modal form temp attachments
   editingBill: null,
   pendingNewFiles: [],
   removedExistingFileIds: [],
   activePreviewUrls: [],
-  deferredInstallPrompt: null,
-  isConnecting: false
+  deferredInstallPrompt: null
 };
 
 const storage = new StorageManager(state.settings);
@@ -135,60 +132,135 @@ function buildDateTree(bills, rootFolderName) {
   return tree;
 }
 
-/**
- * One-click Google Drive Sign-In helper usable from any view
- */
-async function triggerQuickGoogleSignIn(customClientId = null) {
-  if (state.isConnecting) return false;
-  const clientId = (customClientId || state.settings.googleClientId || '').trim();
-  if (!clientId) {
-    showToast('Please enter your Google OAuth Client ID in Drive & Settings.', 'info');
-    navigateTo('settings');
-    return false;
-  }
-
-  state.isConnecting = true;
-  try {
-    const profile = await storage.connectDrive(clientId);
-    saveSettings(state.settings);
-    updateChrome();
-    renderCurrentView();
-    showToast(`Connected Google Drive (${profile.email || profile.name})!`, 'success');
-    return true;
-  } catch (err) {
-    showToast(err.message || 'Could not sign in to Google Drive.', 'error');
-    return false;
-  } finally {
-    state.isConnecting = false;
-  }
-}
-
-// ---------- Sign-In Gate Component ----------
-function renderSignInCardHtml() {
-  const rootName = state.settings.rootFolderName || 'Bills';
+// ---------- Gate Views (Loading / Passcode / One-Time Global Setup) ----------
+function renderLoadingCardHtml() {
   return `
-    <div class="card" style="max-width:560px;margin:32px auto;text-align:center;padding:36px 28px;">
-      <img src="./icons/icon.svg" alt="BillVault" style="width:64px;height:64px;border-radius:16px;margin-bottom:16px;box-shadow:var(--shadow-sm);" />
-      <h2 style="margin:0 0 8px;font-size:22px;font-weight:800;letter-spacing:-0.02em;">Connect Your Google Drive</h2>
-      <p style="margin:0 0 22px;color:var(--text-secondary);font-size:14.5px;line-height:1.55;">
-        Sign in with Google to store, search, and browse your bills automatically organized into
-        <span class="mono" style="font-size:13px;color:var(--primary-text);">${escapeHtml(rootName)}/YYYY/MM-Month/YYYY-MM-DD/</span> folders in your Drive.
-      </p>
-      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
-        <button class="btn btn-primary" id="heroSignInDriveBtn" type="button" style="padding:11px 22px;font-size:14.5px;">
-          Sign in with Google Drive
-        </button>
-        <button class="btn" id="heroOpenSettingsBtn" type="button">
-          Drive Settings
-        </button>
+    <div class="card" style="max-width:460px;margin:48px auto;text-align:center;padding:38px 24px;">
+      <div style="display:inline-flex;align-items:center;gap:12px;font-size:15px;font-weight:600;color:var(--text-secondary);">
+        <span class="spinner"></span>
+        Loading bills from Google Drive...
       </div>
     </div>
   `;
 }
 
-function bindSignInCard(container) {
-  container.querySelector('#heroSignInDriveBtn')?.addEventListener('click', () => triggerQuickGoogleSignIn());
-  container.querySelector('#heroOpenSettingsBtn')?.addEventListener('click', () => navigateTo('settings'));
+function renderPinGateHtml() {
+  return `
+    <div class="card" style="max-width:420px;margin:44px auto;text-align:center;padding:32px 26px;">
+      <img src="./icons/icon.svg" alt="BillVault" style="width:56px;height:56px;border-radius:14px;margin-bottom:14px;" />
+      <h2 style="margin:0 0 6px;font-size:20px;font-weight:800;">Enter Clinic Passcode</h2>
+      <p style="margin:0 0 18px;font-size:13.5px;color:var(--text-muted);">
+        Unlock BillVault once on this device to access your global Google Drive bills.
+      </p>
+      <form id="pinUnlockForm" style="display:flex;flex-direction:column;gap:12px;">
+        <input class="input" type="password" id="pinInput" placeholder="Enter passcode" autocomplete="current-password" required style="text-align:center;font-size:16px;letter-spacing:0.12em;" />
+        <button class="btn btn-primary" type="submit">Unlock BillVault</button>
+      </form>
+    </div>
+  `;
+}
+
+function bindPinGate(container) {
+  container.querySelector('#pinUnlockForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pin = container.querySelector('#pinInput')?.value.trim();
+    if (!pin) return;
+    try {
+      const ok = await storage.unlockWithPin(pin);
+      if (ok) {
+        showToast('Unlocked! Connected to global Google Drive.', 'success');
+        updateChrome();
+        renderCurrentView();
+      } else {
+        showToast('Incorrect passcode. Please try again.', 'error');
+      }
+    } catch (err) {
+      showToast(err.message || 'Unlock failed.', 'error');
+    }
+  });
+}
+
+function renderGlobalSetupCardHtml() {
+  const origin = window.location.origin;
+  const callbackUrl = `${origin}/api/auth/callback`;
+  const missing = storage.missingEnv || [];
+  const hasId = !missing.includes('GOOGLE_CLIENT_ID');
+  const hasSecret = !missing.includes('GOOGLE_CLIENT_SECRET');
+  const hasToken = !missing.includes('GOOGLE_REFRESH_TOKEN');
+
+  return `
+    <div class="card" style="max-width:680px;margin:20px auto;padding:28px;">
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:14px;">
+        <img src="./icons/icon.svg" alt="BillVault" style="width:44px;height:44px;border-radius:11px;" />
+        <div>
+          <h2 style="margin:0;font-size:20px;font-weight:800;">One-Time Global Google Drive Setup</h2>
+          <div style="font-size:13px;color:var(--text-muted);">Configure once in Vercel — then every device connects automatically forever!</div>
+        </div>
+      </div>
+
+      ${storage.lastError ? `
+        <div style="padding:11px 14px;border-radius:10px;background:var(--danger-bg);color:var(--danger);font-size:13px;margin-bottom:16px;">
+          <strong>Connection Error:</strong> ${escapeHtml(storage.lastError)}
+        </div>
+      ` : ''}
+
+      <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin-bottom:18px;">
+        <div class="detail-stat">
+          <div class="detail-stat-label">GOOGLE_CLIENT_ID</div>
+          <div class="detail-stat-val">${hasId ? '✅ Set' : '❌ Missing'}</div>
+        </div>
+        <div class="detail-stat">
+          <div class="detail-stat-label">GOOGLE_CLIENT_SECRET</div>
+          <div class="detail-stat-val">${hasSecret ? '✅ Set' : '❌ Missing'}</div>
+        </div>
+        <div class="detail-stat">
+          <div class="detail-stat-label">GOOGLE_REFRESH_TOKEN</div>
+          <div class="detail-stat-val">${hasToken ? '✅ Set' : '❌ Missing'}</div>
+        </div>
+      </div>
+
+      <ol class="setup-steps">
+        <li class="setup-step">
+          <span class="step-num">1</span>
+          <div>
+            In <strong>Google Cloud Console → Clients → BillVault Web</strong>, add this exact URL under <strong>Authorized redirect URIs</strong> and click Save:
+            <div class="copy-box">
+              <code>${escapeHtml(callbackUrl)}</code>
+              <button class="btn btn-sm" id="copyCallbackBtn" type="button">Copy</button>
+            </div>
+          </div>
+        </li>
+        <li class="setup-step">
+          <span class="step-num">2</span>
+          <div>
+            In <strong>Vercel → Project Settings → Environment Variables</strong>, add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code>, then <strong>Redeploy</strong>.
+          </div>
+        </li>
+        <li class="setup-step">
+          <span class="step-num">3</span>
+          <div>
+            Click the button below once to sign into Google and generate your permanent <code>GOOGLE_REFRESH_TOKEN</code>, paste it into Vercel Environment Variables, and <strong>Redeploy</strong>:
+            <div style="margin-top:10px;">
+              <a class="btn btn-primary" href="/api/auth/start" ${!storage.hasClientCreds ? 'style="opacity:0.65;"' : ''}>
+                🔑 Generate Global Refresh Token →
+              </a>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </div>
+  `;
+}
+
+function bindGlobalSetupCard(container) {
+  container.querySelector('#copyCallbackBtn')?.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/api/auth/callback`);
+      showToast('Copied redirect URI!', 'success');
+    } catch {
+      showToast('Copy the URL manually.', 'info');
+    }
+  });
 }
 
 // ---------- Chrome & Navigation ----------
@@ -208,23 +280,22 @@ function updateChrome() {
     overview: 'Overview',
     folders: 'Date-Wise Folders',
     bills: 'All Bills',
-    settings: 'Google Drive & Settings'
+    settings: 'Drive & Settings'
   };
   document.getElementById('topbarTitle').textContent = titles[state.view] || 'BillVault';
 
   const isDrive = storage.isDriveConnected();
   const user = storage.getUser();
   const pill = document.getElementById('topbarModePill');
-  if (isDrive) {
+  if (state.loading) {
+    pill.className = 'pill-badge';
+    pill.innerHTML = `Connecting...`;
+  } else if (isDrive) {
     pill.className = 'pill-badge drive';
-    pill.style.cursor = 'default';
-    pill.innerHTML = `<span class="status-dot drive"></span> Google Drive`;
-    pill.onclick = null;
+    pill.innerHTML = `<span class="status-dot drive"></span> Global Drive`;
   } else {
     pill.className = 'pill-badge local';
-    pill.style.cursor = 'pointer';
-    pill.innerHTML = `<span class="status-dot local"></span> Sign in to Drive`;
-    pill.onclick = () => triggerQuickGoogleSignIn();
+    pill.innerHTML = `<span class="status-dot local"></span> Setup Needed`;
   }
 
   const card = document.getElementById('sidebarStorageCard');
@@ -232,11 +303,11 @@ function updateChrome() {
     card.innerHTML = `
       <div class="storage-status-row">
         <span class="status-dot drive"></span>
-        <span>Google Drive Synced</span>
+        <span>Global Drive Active</span>
       </div>
       <div class="storage-meta">
-        ${escapeHtml(user?.email || user?.name || 'Connected')}<br/>
-        Root: <span class="mono">/${escapeHtml(state.settings.rootFolderName || 'Bills')}</span>
+        ${escapeHtml(user?.email || user?.name || 'Connected globally')}<br/>
+        Root: <span class="mono">/${escapeHtml(storage.rootFolderName || 'Bills')}</span>
       </div>
       ${storage.rootFolderId ? `<a class="storage-action-btn" style="display:block;text-align:center;text-decoration:none;" href="https://drive.google.com/drive/folders/${encodeURIComponent(storage.rootFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
     `;
@@ -244,13 +315,12 @@ function updateChrome() {
     card.innerHTML = `
       <div class="storage-status-row">
         <span class="status-dot local"></span>
-        <span>Not Signed In</span>
+        <span>${state.loading ? 'Connecting...' : 'Setup Required'}</span>
       </div>
-      <div class="storage-meta">Sign in with your Google account to access your date-wise bills in Google Drive.</div>
-      <button class="storage-action-btn" id="sidebarConnectBtn" type="button">Sign in with Google →</button>
+      <div class="storage-meta">${state.loading ? 'Connecting to your global Google Drive...' : 'Finish one-time Vercel environment setup to auto-connect all devices.'}</div>
+      ${!state.loading ? `<button class="storage-action-btn" id="sidebarSetupBtn" type="button">Setup Global Drive →</button>` : ''}
     `;
-    const cBtn = document.getElementById('sidebarConnectBtn');
-    if (cBtn) cBtn.addEventListener('click', () => triggerQuickGoogleSignIn());
+    document.getElementById('sidebarSetupBtn')?.addEventListener('click', () => navigateTo('settings'));
   }
 }
 
@@ -303,13 +373,27 @@ function bindBillRowClicks(container) {
   });
 }
 
+function checkGate(container) {
+  if (state.loading) {
+    container.innerHTML = renderLoadingCardHtml();
+    return true;
+  }
+  if (storage.pinRequired && !storage.pinUnlocked) {
+    container.innerHTML = renderPinGateHtml();
+    bindPinGate(container);
+    return true;
+  }
+  if (!storage.isDriveConnected()) {
+    container.innerHTML = renderGlobalSetupCardHtml();
+    bindGlobalSetupCard(container);
+    return true;
+  }
+  return false;
+}
+
 // ---------- VIEW 1: Overview ----------
 function renderOverview(container) {
-  if (!storage.isDriveConnected()) {
-    container.innerHTML = renderSignInCardHtml();
-    bindSignInCard(container);
-    return;
-  }
+  if (checkGate(container)) return;
 
   const bills = storage.bills;
   const currency = state.settings.currency || 'INR';
@@ -402,8 +486,7 @@ function renderOverview(container) {
     </section>
   `;
 
-  const yearSel = document.getElementById('chartYearSelect');
-  yearSel.addEventListener('change', (e) => {
+  document.getElementById('chartYearSelect').addEventListener('change', (e) => {
     state.selectedChartYear = e.target.value;
     renderOverview(container);
   });
@@ -436,14 +519,10 @@ function renderOverview(container) {
 
 // ---------- VIEW 2: Date-Wise Folder Explorer ----------
 function renderDateFolders(container) {
-  if (!storage.isDriveConnected()) {
-    container.innerHTML = renderSignInCardHtml();
-    bindSignInCard(container);
-    return;
-  }
+  if (checkGate(container)) return;
 
   const bills = storage.bills;
-  const rootName = state.settings.rootFolderName || 'Bills';
+  const rootName = storage.rootFolderName || 'Bills';
   const currency = state.settings.currency || 'INR';
   const tree = buildDateTree(bills, rootName);
   const sel = state.folderSelection;
@@ -708,11 +787,7 @@ function exportBillsToCsv(bills) {
 }
 
 function renderAllBills(container) {
-  if (!storage.isDriveConnected()) {
-    container.innerHTML = renderSignInCardHtml();
-    bindSignInCard(container);
-    return;
-  }
+  if (checkGate(container)) return;
 
   const f = state.filters;
   const currency = state.settings.currency || 'INR';
@@ -763,8 +838,7 @@ function renderAllBills(container) {
     </div>
   `;
 
-  const searchInput = document.getElementById('billSearchInput');
-  searchInput.addEventListener('input', (e) => {
+  document.getElementById('billSearchInput').addEventListener('input', (e) => {
     state.filters.query = e.target.value;
     const nextFiltered = getFilteredBills();
     const nextSum = nextFiltered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
@@ -803,11 +877,16 @@ function renderAllBills(container) {
   bindBillRowClicks(container);
 }
 
-// ---------- VIEW 4: Settings & Google Drive Setup ----------
+// ---------- VIEW 4: Settings ----------
 function renderSettings(container) {
+  if (storage.pinRequired && !storage.pinUnlocked) {
+    container.innerHTML = renderPinGateHtml();
+    bindPinGate(container);
+    return;
+  }
+
   const isDrive = storage.isDriveConnected();
   const user = storage.getUser();
-  const origin = window.location.origin;
 
   container.innerHTML = `
     <div class="settings-grid">
@@ -815,43 +894,31 @@ function renderSettings(container) {
         <section class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Google Drive Connection</h2>
-              <div class="card-subtitle">Bills are stored privately in your own Google Drive</div>
+              <h2 class="card-title">Global Google Drive Status</h2>
+              <div class="card-subtitle">Managed centrally via Vercel Environment Variables for all devices</div>
             </div>
             <span class="pill-badge ${isDrive ? 'drive' : 'local'}">
               <span class="status-dot ${isDrive ? 'drive' : 'local'}"></span>
-              ${isDrive ? 'Connected' : 'Not Signed In'}
+              ${isDrive ? 'Connected Globally' : 'Setup Needed'}
             </span>
           </div>
 
           ${isDrive ? `
-            <div style="padding:12px 14px;border-radius:10px;background:var(--primary-light);border:1px solid var(--primary-border);margin-bottom:16px;font-size:13.5px;">
-              <div><strong>Signed in as:</strong> ${escapeHtml(user?.name || 'Google Account')} ${user?.email ? `(${escapeHtml(user.email)})` : ''}</div>
-              <div style="margin-top:4px;"><strong>Folder format:</strong> <span class="mono">${escapeHtml(state.settings.rootFolderName || 'Bills')}/YYYY/MM-Month/YYYY-MM-DD/</span></div>
+            <div style="padding:12px 14px;border-radius:10px;background:var(--primary-light);border:1px solid var(--primary-border);margin-bottom:16px;font-size:13.5px;line-height:1.55;">
+              <div><strong>Global Account:</strong> ${escapeHtml(user?.name || 'Google Drive')} ${user?.email ? `(${escapeHtml(user.email)})` : ''}</div>
+              <div><strong>Folder format:</strong> <span class="mono">${escapeHtml(storage.rootFolderName)}/YYYY/MM-Month/YYYY-MM-DD/</span></div>
+              <div><strong>Multi-Device Access:</strong> Automatic — new devices connect instantly with zero Google login.</div>
             </div>
-          ` : ''}
-
-          <div class="form-grid">
-            <div class="form-field full">
-              <label class="form-label" for="clientIdInput">Google OAuth 2.0 Client ID</label>
-              <input class="input mono" type="text" id="clientIdInput" placeholder="1234567890-xxxxxxxxxxxx.apps.googleusercontent.com" value="${escapeHtml(state.settings.googleClientId || '')}" />
-            </div>
-            <div class="form-field full">
-              <label class="form-label" for="rootFolderInput">Root Folder Name in Google Drive</label>
-              <input class="input mono" type="text" id="rootFolderInput" placeholder="Bills" value="${escapeHtml(state.settings.rootFolderName || 'Bills')}" />
-            </div>
-          </div>
-
-          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
-            ${!isDrive ? `
-              <button class="btn btn-primary" id="connectDriveBtn" type="button">Sign in & Connect Google Drive</button>
-              <button class="btn" id="saveDriveConfigBtn" type="button">Save Settings</button>
-            ` : `
-              <button class="btn" id="saveDriveConfigBtn" type="button">Save Folder Name</button>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              ${storage.rootFolderId ? `<a class="btn btn-primary" href="https://drive.google.com/drive/folders/${encodeURIComponent(storage.rootFolderId)}" target="_blank" rel="noopener">Open Bills Folder in Drive ↗</a>` : ''}
               <button class="btn" id="rebuildIndexBtn" type="button">🔄 Rebuild Drive Index</button>
-              <button class="btn btn-danger" id="disconnectDriveBtn" type="button">Sign Out</button>
-            `}
-          </div>
+            </div>
+          ` : `
+            <p style="font-size:13.5px;color:var(--text-secondary);margin-top:0;">
+              Add <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, and <code>GOOGLE_REFRESH_TOKEN</code> in Vercel Environment Variables once so every device connects automatically.
+            </p>
+            <a class="btn btn-primary" href="/api/auth/start">🔑 Generate Global Refresh Token →</a>
+          `}
 
           <div class="upload-progress-bar" id="settingsProgress">
             <span class="spinner"></span>
@@ -891,39 +958,26 @@ function renderSettings(container) {
         </section>
       </div>
 
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">Google Drive Setup Reference</h2>
-            <div class="card-subtitle">Your Authorized JavaScript origin and privacy details</div>
-          </div>
-        </div>
-        <ol class="setup-steps">
-          <li class="setup-step">
-            <span class="step-num">1</span>
-            <div>Enable <strong>Google Drive API</strong> in <a href="https://console.cloud.google.com/" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">Google Cloud Console</a>.</div>
-          </li>
-          <li class="setup-step">
-            <span class="step-num">2</span>
-            <div>Add your Gmail under <strong>Google Auth Platform → Audience → Test users</strong>.</div>
-          </li>
-          <li class="setup-step">
-            <span class="step-num">3</span>
+      ${!isDrive ? renderGlobalSetupCardHtml() : `
+        <section class="card">
+          <div class="card-header">
             <div>
-              Under <strong>Authorized JavaScript origins</strong> for your Web OAuth Client, ensure this exact URL is listed:
-              <div class="copy-box">
-                <code id="originCodeText">${escapeHtml(origin)}</code>
-                <button class="btn btn-sm" id="copyOriginBtn" type="button">Copy</button>
-              </div>
+              <h2 class="card-title">Security & Optional Passcode</h2>
+              <div class="card-subtitle">Keep your global clinic Drive protected</div>
             </div>
-          </li>
-        </ol>
-        <div style="margin-top:16px;padding:12px;border-radius:10px;background:var(--surface-subtle);font-size:12.5px;color:var(--text-secondary);line-height:1.5;">
-          <strong>Privacy First:</strong> BillVault requests only the least-privilege <code>drive.file</code> scope — it only sees folders and files created by BillVault, and uploads straight from your browser to Google Drive with no third-party server.
-        </div>
-      </section>
+          </div>
+          <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;margin-top:0;">
+            Your Google Drive credentials are stored exclusively on the Vercel server (never sent to browsers).
+          </p>
+          <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;">
+            <strong>Optional Clinic Passcode:</strong> To prevent strangers from accessing your bills if they guess your URL, add an <code>APP_PIN</code> variable in <strong>Vercel → Environment Variables</strong> (e.g., a 4–6 digit PIN) and redeploy. Trusted devices only enter it once.
+          </p>
+        </section>
+      `}
     </div>
   `;
+
+  bindGlobalSetupCard(container);
 
   const setProgress = (visible, msg = '') => {
     const bar = document.getElementById('settingsProgress');
@@ -932,67 +986,12 @@ function renderSettings(container) {
     if (txt) txt.textContent = msg;
   };
 
-  document.getElementById('copyOriginBtn')?.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(origin);
-      showToast('Copied origin URL to clipboard!', 'success');
-    } catch {
-      showToast('Select and copy the URL manually.', 'info');
-    }
-  });
-
-  document.getElementById('saveDriveConfigBtn')?.addEventListener('click', async () => {
-    state.settings.googleClientId = document.getElementById('clientIdInput').value.trim();
-    state.settings.rootFolderName = document.getElementById('rootFolderInput').value.trim() || 'Bills';
-    saveSettings(state.settings);
-    storage.updateSettings(state.settings);
-    if (storage.isDriveConnected()) {
-      await storage.loadBills();
-    }
-    updateChrome();
-    showToast('Drive settings saved.', 'success');
-  });
-
-  document.getElementById('connectDriveBtn')?.addEventListener('click', async () => {
-    const clientId = document.getElementById('clientIdInput').value.trim();
-    const rootFolder = document.getElementById('rootFolderInput').value.trim() || 'Bills';
-    if (!clientId) {
-      showToast('Please paste your Google OAuth Client ID first.', 'error');
-      return;
-    }
-    state.settings.googleClientId = clientId;
-    state.settings.rootFolderName = rootFolder;
-    saveSettings(state.settings);
-    storage.updateSettings(state.settings);
-
-    try {
-      setProgress(true, 'Signing in with Google and loading your Drive bills...');
-      const profile = await storage.connectDrive(clientId);
-      saveSettings(state.settings);
-      updateChrome();
-      showToast(`Connected Google Drive (${profile.email || profile.name})!`, 'success');
-      renderSettings(container);
-    } catch (err) {
-      showToast(err.message || 'Could not connect Google Drive.', 'error');
-    } finally {
-      setProgress(false);
-    }
-  });
-
-  document.getElementById('disconnectDriveBtn')?.addEventListener('click', () => {
-    storage.disconnectDrive();
-    updateChrome();
-    showToast('Signed out of Google Drive.', 'info');
-    renderSettings(container);
-  });
-
   document.getElementById('rebuildIndexBtn')?.addEventListener('click', async () => {
     try {
       setProgress(true, 'Scanning Google Drive for BillVault files...');
       const total = await storage.rebuildDriveIndex();
       updateChrome();
       showToast(`Rebuilt index with ${total} bill(s) from Google Drive.`, 'success');
-      renderSettings(container);
     } catch (err) {
       showToast(err.message || 'Failed to rebuild Drive index.', 'error');
     } finally {
@@ -1051,7 +1050,7 @@ function populateFormSelects() {
 
 function updateDrivePathPreview() {
   const dateVal = document.getElementById('billDateInput').value || getTodayISO();
-  const seg = getDateFolderSegments(dateVal, state.settings.rootFolderName || 'Bills');
+  const seg = getDateFolderSegments(dateVal, storage.rootFolderName || 'Bills');
   document.getElementById('drivePathText').textContent = `Drive Path: ${seg.pathString}/`;
 }
 
@@ -1117,10 +1116,11 @@ function addFilesToForm(fileList) {
   renderFormFilePreviews();
 }
 
-async function openBillFormModal(bill = null, defaultDate = null) {
+function openBillFormModal(bill = null, defaultDate = null) {
   if (!storage.isDriveConnected()) {
-    const ok = await triggerQuickGoogleSignIn();
-    if (!ok) return;
+    showToast('Finish the one-time global Google Drive setup first.', 'info');
+    navigateTo('settings');
+    return;
   }
 
   state.editingBill = bill;
@@ -1192,7 +1192,7 @@ async function handleBillFormSubmit(e) {
       (msg) => { progressText.textContent = msg; }
     );
 
-    const seg = getDateFolderSegments(saved.date, state.settings.rootFolderName || 'Bills');
+    const seg = getDateFolderSegments(saved.date, storage.rootFolderName || 'Bills');
     state.expandedYears.add(seg.year);
     state.expandedMonths.add(`${seg.year}/${seg.month}`);
 
@@ -1296,10 +1296,6 @@ async function openBillDetailModal(bill) {
 
     try {
       const blob = await storage.getFileBlob(f);
-      if (!blob) {
-        stage.innerHTML = `<div style="color:var(--text-muted);padding:20px;text-align:center;">File preview unavailable.</div>`;
-        return;
-      }
       const url = URL.createObjectURL(blob);
       state.activePreviewUrls.push(url);
       const mime = f.mimeType || blob.type || '';
@@ -1359,16 +1355,18 @@ function bindGlobalEvents() {
   });
 
   document.getElementById('refreshBtn')?.addEventListener('click', async () => {
-    if (!storage.isDriveConnected()) {
-      await triggerQuickGoogleSignIn();
-      return;
-    }
     try {
+      state.loading = true;
+      updateChrome();
       await storage.loadBills();
+      state.loading = false;
       updateChrome();
       renderCurrentView();
       showToast('Synced latest bills from Google Drive.', 'info');
     } catch (err) {
+      state.loading = false;
+      updateChrome();
+      renderCurrentView();
       showToast(err.message || 'Refresh failed.', 'error');
     }
   });
@@ -1434,6 +1432,8 @@ async function init() {
   applyTheme(state.settings.theme);
   populateFormSelects();
   bindGlobalEvents();
+  updateChrome();
+  renderCurrentView();
 
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
@@ -1442,11 +1442,12 @@ async function init() {
   try {
     await storage.loadBills();
   } catch (err) {
-    storage.disconnectDrive();
-    showToast(err.message || 'Please sign in with Google Drive.', 'info');
+    showToast(err.message || 'Could not load global Google Drive.', 'error');
+  } finally {
+    state.loading = false;
   }
 
-  const todaySeg = getDateFolderSegments(getTodayISO(), state.settings.rootFolderName || 'Bills');
+  const todaySeg = getDateFolderSegments(getTodayISO(), storage.rootFolderName || 'Bills');
   state.expandedYears.add(todaySeg.year);
   state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
 

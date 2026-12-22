@@ -12,8 +12,6 @@
   <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./css/styles.css" />
-  <!-- Google Identity Services for OAuth 2.0 Sign-In -->
-  <script src="https://accounts.google.com/gsi/client" async defer></script>
 </head>
 <body>
   <div class="app-shell">
@@ -66,7 +64,7 @@
           <h1 class="page-title" id="topbarTitle">Overview</h1>
         </div>
         <div class="topbar-actions">
-          <span class="pill-badge local" id="topbarModePill" title="Google Drive connection status">Not Signed In</span>
+          <span class="pill-badge" id="topbarModePill" title="Global Google Drive status">Connecting...</span>
           <button class="icon-btn" id="refreshBtn" type="button" title="Refresh bills" aria-label="Refresh bills">
             <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
           </button>

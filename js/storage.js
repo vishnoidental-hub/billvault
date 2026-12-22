@@ -1,22 +1,72 @@
-// Pure Google Drive v3 Storage Manager (No local vault / demo data)
-import { GoogleDriveClient } from './drive-api.js';
-import { getDateFolderSegments, generateId } from './config.js';
+// Global Google Drive API Client (talks to Vercel /api/* endpoints — zero per-device Google login)
+import { generateId, loadSavedPin, savePin } from './config.js';
+
+const MAX_DIRECT_UPLOAD_BYTES = 3.8 * 1024 * 1024; // stay safely under Vercel 4.5 MB body limit
+
+/**
+ * Optimizes large camera photos (> 3.2 MB) so mobile uploads stay fast and crisp
+ */
+async function optimizeImageIfNeeded(file) {
+  if (!file || !(file.type || '').startsWith('image/') || file.type === 'image/svg+xml') {
+    return file;
+  }
+  if (file.size <= 3.2 * 1024 * 1024) return file;
+
+  return new Promise((resolve) => {
+    const img = new Image();
+    const objUrl = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(objUrl);
+      const maxDim = 2200;
+      let { width, height } = img;
+      if (width > maxDim || height > maxDim) {
+        const scale = Math.min(maxDim / width, maxDim / height);
+        width = Math.round(width * scale);
+        height = Math.round(height * scale);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      ctx.drawImage(img, 0, 0, width, height);
+      canvas.toBlob(
+        (blob) => {
+          if (!blob) return resolve(file);
+          const newName = (file.name || 'receipt.jpg').replace(/\.[^.]+$/, '') + '.jpg';
+          resolve(new File([blob], newName, { type: 'image/jpeg' }));
+        },
+        'image/jpeg',
+        0.86
+      );
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      resolve(file);
+    };
+    img.src = objUrl;
+  });
+}
 
 export class StorageManager {
   constructor(settings) {
     this.settings = settings;
-    this.drive = new GoogleDriveClient();
     this.bills = [];
+    this.configured = false;
+    this.hasClientCreds = false;
+    this.missingEnv = [];
+    this.pinRequired = false;
+    this.pinUnlocked = true;
+    this.rootFolderName = 'Bills';
     this.rootFolderId = null;
+    this.account = null;
+    this.lastError = null;
     this._purgeLegacyLocalVault();
   }
 
-  /**
-   * Cleans up any legacy local demo IndexedDB/flags from earlier versions
-   */
   _purgeLegacyLocalVault() {
     try {
       localStorage.removeItem('billvault_demo_seeded_v1');
+      sessionStorage.removeItem('billvault_gis_token_v1');
       if (typeof indexedDB !== 'undefined' && indexedDB.deleteDatabase) {
         indexedDB.deleteDatabase('billvault_local_db_v1');
       }
@@ -29,156 +79,206 @@ export class StorageManager {
     this.settings = settings;
   }
 
+  _headers(extra = {}) {
+    const headers = { ...extra };
+    const pin = loadSavedPin();
+    if (pin) headers['x-billvault-pin'] = pin;
+    return headers;
+  }
+
   isDriveConnected() {
-    return this.drive.isSignedIn();
+    return this.configured && this.pinUnlocked && !this.lastError;
   }
 
   getUser() {
-    return this.drive.getUser();
+    return this.account;
   }
 
-  async connectDrive(clientId) {
-    const idToUse = (clientId || this.settings.googleClientId || '').trim();
-    const profile = await this.drive.signIn(idToUse);
-    this.settings.googleClientId = idToUse;
+  async unlockWithPin(pin) {
+    savePin(pin);
     await this.loadBills();
-    return profile;
-  }
-
-  disconnectDrive() {
-    this.drive.signOut();
-    this.bills = [];
-    this.rootFolderId = null;
+    return this.pinUnlocked;
   }
 
   async loadBills() {
-    const rootName = this.settings.rootFolderName || 'Bills';
-    if (!this.isDriveConnected()) {
+    this.lastError = null;
+    const statusRes = await fetch('/api/status', { headers: this._headers() });
+    if (!statusRes.ok) {
+      throw new Error('Could not reach BillVault server API.');
+    }
+    const status = await statusRes.json();
+    this.configured = Boolean(status.configured);
+    this.hasClientCreds = Boolean(status.hasClientCreds);
+    this.missingEnv = Array.isArray(status.missing) ? status.missing : [];
+    this.rootFolderName = status.rootFolderName || 'Bills';
+    this.pinRequired = Boolean(status.pinRequired);
+    this.pinUnlocked = !status.pinRequired || Boolean(status.pinValid);
+
+    if (!this.configured || !this.pinUnlocked) {
       this.bills = [];
-      this.rootFolderId = null;
       return this.bills;
     }
 
-    const { bills, rootFolderId } = await this.drive.loadBillsIndex(rootName);
-    this.rootFolderId = rootFolderId;
-    this.bills = bills
-      .map(b => ({
-        ...b,
-        folderPath: b.folderPath || getDateFolderSegments(b.date, rootName).pathString
-      }))
-      .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
+    const res = await fetch('/api/bills', { headers: this._headers() });
+    const data = await res.json();
+    if (res.status === 401 && data.code === 'PIN_REQUIRED') {
+      this.pinRequired = true;
+      this.pinUnlocked = false;
+      this.bills = [];
+      return this.bills;
+    }
+    if (!res.ok) {
+      this.lastError = data.error || 'Failed to load bills from global Google Drive.';
+      throw new Error(this.lastError);
+    }
+
+    this.rootFolderName = data.rootFolderName || this.rootFolderName;
+    this.rootFolderId = data.rootFolderId || null;
+    this.account = data.account || null;
+    this.bills = Array.isArray(data.bills) ? data.bills : [];
     return this.bills;
   }
 
-  async saveBill(billInput, newFiles = [], removedFileIds = [], onProgress = null) {
-    if (!this.isDriveConnected()) {
-      throw new Error('Please sign in with Google Drive first to save bills.');
+  async _uploadSingleFile(rawFile, billMeta, index, onProgress) {
+    const file = await optimizeImageIfNeeded(rawFile);
+
+    if (file.size <= MAX_DIRECT_UPLOAD_BYTES) {
+      const form = new FormData();
+      form.append('file', file);
+      form.append('originalName', rawFile.name || file.name || 'receipt.jpg');
+      form.append('billId', billMeta.id);
+      form.append('date', billMeta.date);
+      form.append('vendor', billMeta.vendor);
+      form.append('amount', String(billMeta.amount || 0));
+      form.append('currency', billMeta.currency || 'INR');
+      form.append('category', billMeta.category || 'other');
+      form.append('notes', billMeta.notes || '');
+      form.append('index', String(index));
+
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: this._headers(),
+        body: form
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || `Failed to upload ${rawFile.name}`);
+      return data.file;
     }
 
-    const rootName = this.settings.rootFolderName || 'Bills';
+    // Large file (> 3.8 MB, e.g. large PDF): use server-initiated Google Drive resumable upload
+    if (onProgress) onProgress(`Starting large-file upload for ${rawFile.name}...`);
+    const initRes = await fetch('/api/upload', {
+      method: 'POST',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        bill: billMeta,
+        originalName: rawFile.name,
+        mimeType: file.type || 'application/octet-stream',
+        fileSize: file.size,
+        index
+      })
+    });
+    const initData = await initRes.json();
+    if (!initRes.ok || !initData.uploadUrl) {
+      throw new Error(initData.error || 'Could not start large-file Drive upload.');
+    }
+
+    if (onProgress) onProgress(`Uploading ${rawFile.name} directly to Google Drive...`);
+    const putRes = await fetch(initData.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file
+    });
+    if (!putRes.ok) {
+      throw new Error(`Direct Google Drive upload failed (${putRes.status}).`);
+    }
+    const uploaded = await putRes.json();
+    return {
+      id: uploaded.id,
+      driveFileId: uploaded.id,
+      name: uploaded.name || initData.driveName,
+      originalName: rawFile.name,
+      mimeType: uploaded.mimeType || file.type || 'application/octet-stream',
+      size: Number(uploaded.size) || file.size,
+      webViewLink: uploaded.webViewLink || `https://drive.google.com/file/d/${uploaded.id}/view`,
+      folderId: initData.folderId,
+      folderPath: initData.folderPath
+    };
+  }
+
+  async saveBill(billInput, newFiles = [], removedFileIds = [], onProgress = null) {
     const id = billInput.id || generateId();
-    const now = new Date().toISOString();
-    const existingBill = this.bills.find(b => b.id === id);
-    const seg = getDateFolderSegments(billInput.date, rootName);
+    const billMeta = { ...billInput, id };
 
-    if (onProgress) onProgress(`Ensuring Drive folder ${seg.pathString}...`);
-    const hierarchy = await this.drive.ensureDateFolderHierarchy(billInput.date, rootName);
-
-    // Handle removed files
-    let keptFiles = (billInput.files || []).filter(
+    const keptFiles = (billInput.files || []).filter(
       f => !removedFileIds.includes(f.id) && !removedFileIds.includes(f.driveFileId)
     );
-    for (const fid of removedFileIds) {
-      if (onProgress) onProgress('Removing deleted attachment from Drive...');
-      await this.drive.trashFile(fid);
-    }
 
-    // If date changed on an existing bill, move existing Drive files into the new date folder
-    if (existingBill && existingBill.date !== billInput.date && keptFiles.length > 0) {
-      if (onProgress) onProgress(`Moving files to ${seg.pathString}...`);
-      const movedFiles = [];
-      for (const f of keptFiles) {
-        if (f.driveFileId) {
-          const moved = await this.drive.moveFileToDateFolder(f.driveFileId, f.folderId, billInput.date, rootName);
-          movedFiles.push({ ...f, folderId: moved.folderId, folderPath: moved.folderPath });
-        } else {
-          movedFiles.push(f);
-        }
-      }
-      keptFiles = movedFiles;
-    }
-
-    // Upload new files
     const uploadedFiles = [];
     for (let i = 0; i < newFiles.length; i++) {
       const f = newFiles[i];
-      if (onProgress) onProgress(`Uploading ${f.name} (${i + 1}/${newFiles.length}) to ${seg.pathString}...`);
-      const uploaded = await this.drive.uploadFileToDateFolder(
-        f,
-        f.name,
-        { ...billInput, id },
-        keptFiles.length + i,
-        rootName
-      );
+      if (onProgress) onProgress(`Uploading ${f.name} (${i + 1}/${newFiles.length}) to Google Drive...`);
+      const uploaded = await this._uploadSingleFile(f, billMeta, keptFiles.length + i, onProgress);
       uploadedFiles.push(uploaded);
     }
 
-    const billRecord = {
-      id,
-      date: billInput.date,
-      vendor: (billInput.vendor || '').trim(),
-      amount: Number(billInput.amount) || 0,
-      currency: billInput.currency || this.settings.currency || 'INR',
-      category: billInput.category || 'other',
-      notes: (billInput.notes || '').trim(),
-      folderId: hierarchy.dateId,
-      folderPath: hierarchy.pathString,
-      files: [...keptFiles, ...uploadedFiles],
-      createdAt: existingBill?.createdAt || billInput.createdAt || now,
-      updatedAt: now
-    };
+    if (onProgress) onProgress('Saving bill details & updating Google Drive index...');
+    const res = await fetch('/api/bills', {
+      method: 'POST',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        bill: {
+          ...billMeta,
+          files: [...keptFiles, ...uploadedFiles]
+        },
+        removedFileIds
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to save bill.');
 
-    const nextBills = existingBill
-      ? this.bills.map(b => (b.id === id ? billRecord : b))
-      : [billRecord, ...this.bills];
-
-    if (onProgress) onProgress('Updating bills-index.json in Google Drive...');
-    await this.drive.saveBillsIndex(nextBills, rootName);
-    this.bills = nextBills.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
-    return billRecord;
+    this.bills = Array.isArray(data.bills) ? data.bills : this.bills;
+    return data.bill;
   }
 
-  async deleteBill(billId, onProgress = null) {
-    if (!this.isDriveConnected()) {
-      throw new Error('Please sign in with Google Drive first.');
-    }
-
-    const rootName = this.settings.rootFolderName || 'Bills';
-    const bill = this.bills.find(b => b.id === billId);
-    if (bill?.files) {
-      for (const f of bill.files) {
-        if (f.driveFileId) {
-          if (onProgress) onProgress(`Moving ${f.name} to Drive Trash...`);
-          await this.drive.trashFile(f.driveFileId);
-        }
-      }
-    }
-    const nextBills = this.bills.filter(b => b.id !== billId);
-    if (onProgress) onProgress('Updating Google Drive index...');
-    await this.drive.saveBillsIndex(nextBills, rootName);
-    this.bills = nextBills;
+  async deleteBill(billId) {
+    const res = await fetch(`/api/bills?id=${encodeURIComponent(billId)}`, {
+      method: 'DELETE',
+      headers: this._headers()
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to delete bill.');
+    this.bills = Array.isArray(data.bills) ? data.bills : this.bills.filter(b => b.id !== billId);
   }
 
   async getFileBlob(fileMeta) {
-    if (!this.isDriveConnected() || !fileMeta.driveFileId) {
-      throw new Error('Sign in with Google Drive to view this receipt.');
+    const params = new URLSearchParams({
+      id: fileMeta.driveFileId || fileMeta.id,
+      mime: fileMeta.mimeType || '',
+      name: fileMeta.name || 'receipt'
+    });
+    const res = await fetch(`/api/file?${params.toString()}`, {
+      headers: this._headers()
+    });
+    if (!res.ok) {
+      let msg = 'Could not load receipt preview from Google Drive.';
+      try {
+        const j = await res.json();
+        if (j.error) msg = j.error;
+      } catch {}
+      throw new Error(msg);
     }
-    return await this.drive.downloadFileBlob(fileMeta.driveFileId);
+    return await res.blob();
   }
 
   async rebuildDriveIndex() {
-    if (!this.isDriveConnected()) throw new Error('Connect Google Drive first.');
-    this.bills = await this.drive.rebuildIndexFromDrive(this.settings.rootFolderName || 'Bills');
+    const res = await fetch('/api/rebuild', {
+      method: 'POST',
+      headers: this._headers()
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to rebuild Drive index.');
+    this.bills = Array.isArray(data.bills) ? data.bills : [];
     return this.bills.length;
   }
 }

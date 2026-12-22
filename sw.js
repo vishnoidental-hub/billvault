@@ -1,12 +1,11 @@
-// BillVault Service Worker — Offline App Shell Cache
-const CACHE_NAME = 'billvault-shell-v2';
+// BillVault Service Worker — Offline App Shell Cache (never caches /api/*)
+const CACHE_NAME = 'billvault-shell-v3';
 const APP_SHELL = [
   './',
   './index.html',
   './manifest.json',
   './css/styles.css',
   './js/config.js',
-  './js/drive-api.js',
   './js/storage.js',
   './js/ui-charts.js',
   './js/app.js',
@@ -33,8 +32,8 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
-  // Never intercept Google APIs or OAuth requests
   if (url.origin !== self.location.origin) return;
+  if (url.pathname.startsWith('/api/')) return;
   if (event.request.method !== 'GET') return;
 
   event.respondWith(

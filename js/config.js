@@ -1,6 +1,6 @@
 // BillVault Configuration & Helpers
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '2.0.0';
 
 export const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -30,11 +30,10 @@ export const CURRENCIES = [
   { code: 'AED', symbol: 'AED ', locale: 'en-AE', label: 'AED (UAE Dirham)' }
 ];
 
-export const SETTINGS_KEY = 'billvault_settings_v1';
+export const SETTINGS_KEY = 'billvault_settings_v2';
+export const PIN_KEY = 'billvault_pin_v1';
 
 export const DEFAULT_SETTINGS = {
-  googleClientId: '215765774431-hmbc2kjh6rhbkftogorg133ehs5jcbla.apps.googleusercontent.com',
-  rootFolderName: 'Bills',
   currency: 'INR',
   theme: 'light'
 };
@@ -43,12 +42,7 @@ export function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_SETTINGS,
-      ...parsed,
-      googleClientId: parsed.googleClientId || DEFAULT_SETTINGS.googleClientId
-    };
+    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }
@@ -56,6 +50,21 @@ export function loadSettings() {
 
 export function saveSettings(settings) {
   localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+export function loadSavedPin() {
+  try {
+    return localStorage.getItem(PIN_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function savePin(pin) {
+  try {
+    if (pin) localStorage.setItem(PIN_KEY, pin);
+    else localStorage.removeItem(PIN_KEY);
+  } catch {}
 }
 
 export function getCategoryMeta(id) {
@@ -130,24 +139,6 @@ export function formatReadableDate(dateStr) {
   if (!match) return dateStr;
   const d = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
-}
-
-export function sanitizeFilename(name) {
-  return (name || 'bill')
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-    .replace(/\s+/g, '-')
-    .replace(/-+/g, '-')
-    .slice(0, 60)
-    .replace(/^-|-$/g, '') || 'bill';
-}
-
-export function buildDriveFileName(bill, originalFileName, index = 0) {
-  const extMatch = /\.([a-zA-Z0-9]+)$/.exec(originalFileName || '');
-  const ext = extMatch ? extMatch[1].toLowerCase() : 'bin';
-  const safeVendor = sanitizeFilename(bill.vendor);
-  const amtPart = bill.amount ? `_${Number(bill.amount).toFixed(2)}` : '';
-  const suffix = index > 0 ? `_${index + 1}` : '';
-  return `${bill.date}_${safeVendor}${amtPart}${suffix}.${ext}`;
 }
 
 export function formatFileSize(bytes) {
