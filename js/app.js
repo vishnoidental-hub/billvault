@@ -23,13 +23,16 @@ const state = {
   loading: true,
   scanning: false,
   selectedChartYear: String(new Date().getFullYear()),
+  folderDateMode: 'bill', // 'bill' | 'entered'
   folderSelection: { year: null, month: null, date: null },
   expandedYears: new Set([String(new Date().getFullYear())]),
   expandedMonths: new Set(),
   filters: {
     query: '',
     category: 'all',
+    dateBasis: 'bill', // 'bill' | 'entered'
     month: 'all',
+    exactDate: '',
     sort: 'date-desc'
   },
   editingBill: null,
@@ -105,10 +108,15 @@ function getAvailableYears(bills) {
   return Array.from(years).sort((a, b) => b.localeCompare(a));
 }
 
-function buildDateTree(bills, rootFolderName) {
+function getBillEnteredDate(bill) {
+  return bill.enteredDate || (bill.createdAt ? String(bill.createdAt).slice(0, 10) : bill.date);
+}
+
+function buildDateTree(bills, rootFolderName, dateMode = 'bill') {
   const tree = new Map();
   for (const b of bills) {
-    const seg = getDateFolderSegments(b.date, rootFolderName);
+    const targetDate = dateMode === 'entered' ? getBillEnteredDate(b) : b.date;
+    const seg = getDateFolderSegments(targetDate, rootFolderName);
     if (!tree.has(seg.year)) {
       tree.set(seg.year, { year: seg.year, total: 0, count: 0, months: new Map() });
     }
@@ -135,14 +143,14 @@ function buildDateTree(bills, rootFolderName) {
         date: seg.date,
         total: 0,
         count: 0,
-        folderId: b.folderId || null,
+        folderId: dateMode === 'bill' ? (b.folderId || null) : null,
         bills: []
       });
     }
     const dNode = mNode.dates.get(seg.date);
     dNode.total += Number(b.amount) || 0;
     dNode.count += 1;
-    if (!dNode.folderId && b.folderId) dNode.folderId = b.folderId;
+    if (dateMode === 'bill' && !dNode.folderId && b.folderId) dNode.folderId = b.folderId;
     dNode.bills.push(b);
   }
   return tree;
@@ -351,6 +359,7 @@ function navigateTo(view) {
 function renderBillRowHtml(bill) {
   const cat = getCategoryMeta(bill.category);
   const fileCount = (bill.files || []).length;
+  const enteredDate = getBillEnteredDate(bill);
   return `
     <div class="bill-row" data-bill-id="${escapeHtml(bill.id)}" role="button" tabindex="0">
       <div class="bill-cat-icon" style="background:${cat.bg};color:${cat.color};">${cat.icon}</div>
@@ -359,7 +368,8 @@ function renderBillRowHtml(bill) {
           <span class="bill-vendor">${escapeHtml(bill.vendor)}</span>
         </div>
         <div class="bill-meta">
-          <span>📅 ${escapeHtml(formatReadableDate(bill.date))}</span>
+          <span title="Bill Date (printed on bill)">🧾 Bill: <strong>${escapeHtml(formatReadableDate(bill.date))}</strong></span>
+          <span title="Entered Date (added to app)">• 📥 Entered: ${escapeHtml(formatReadableDate(enteredDate))}</span>
           <span>• ${escapeHtml(cat.label)}</span>
           <span class="bill-folder-chip">📁 ${escapeHtml(bill.folderPath)}</span>
         </div>
@@ -540,23 +550,28 @@ function renderDateFolders(container) {
   const bills = storage.bills;
   const rootName = storage.rootFolderName || 'Bills';
   const currency = state.settings.currency || 'INR';
-  const tree = buildDateTree(bills, rootName);
+  const dateMode = state.folderDateMode || 'bill';
+  const getTargetDate = (b) => (dateMode === 'entered' ? getBillEnteredDate(b) : b.date);
+
+  const tree = buildDateTree(bills, rootName, dateMode);
   const sel = state.folderSelection;
 
   const sortedYears = Array.from(tree.values()).sort((a, b) => b.year.localeCompare(a.year));
 
   let filtered = bills;
-  let activeFolderId = storage.rootFolderId;
+  let activeFolderId = dateMode === 'bill' ? storage.rootFolderId : null;
   if (sel.year) {
-    filtered = filtered.filter(b => getDateFolderSegments(b.date, rootName).year === sel.year);
+    filtered = filtered.filter(b => getDateFolderSegments(getTargetDate(b), rootName).year === sel.year);
   }
   if (sel.month) {
-    filtered = filtered.filter(b => getDateFolderSegments(b.date, rootName).month === sel.month);
+    filtered = filtered.filter(b => getDateFolderSegments(getTargetDate(b), rootName).month === sel.month);
   }
   if (sel.date) {
-    filtered = filtered.filter(b => b.date === sel.date);
-    const matchingDate = filtered.find(b => b.folderId);
-    if (matchingDate) activeFolderId = matchingDate.folderId;
+    filtered = filtered.filter(b => getTargetDate(b) === sel.date);
+    if (dateMode === 'bill') {
+      const matchingDate = filtered.find(b => b.folderId);
+      if (matchingDate) activeFolderId = matchingDate.folderId;
+    }
   }
 
   const filteredTotal = filtered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
@@ -618,18 +633,20 @@ function renderDateFolders(container) {
 
   const dateGroups = new Map();
   for (const b of filtered) {
-    if (!dateGroups.has(b.date)) dateGroups.set(b.date, []);
-    dateGroups.get(b.date).push(b);
+    const keyDate = getTargetDate(b);
+    if (!dateGroups.has(keyDate)) dateGroups.set(keyDate, []);
+    dateGroups.get(keyDate).push(b);
   }
   const sortedGroupEntries = Array.from(dateGroups.entries()).sort((a, b) => b[0].localeCompare(a[0]));
 
+  const dateTypeLabel = dateMode === 'entered' ? '📥 Entered' : '🧾 Bill Date';
   const groupsHtml = sortedGroupEntries.length > 0
     ? sortedGroupEntries.map(([dateStr, groupBills]) => {
         const daySum = groupBills.reduce((s, b) => s + (Number(b.amount) || 0), 0);
         return `
           <div class="date-group-header">
             <div class="date-group-title">
-              <span>📅 ${escapeHtml(formatReadableDate(dateStr))}</span>
+              <span>${dateTypeLabel}: ${escapeHtml(formatReadableDate(dateStr))}</span>
               <span class="mono" style="font-size:11.5px;color:var(--text-muted);">(${escapeHtml(dateStr)})</span>
             </div>
             <div class="date-group-sum tabular">${escapeHtml(formatMoney(daySum, currency))}</div>
@@ -662,7 +679,11 @@ function renderDateFolders(container) {
   container.innerHTML = `
     <div class="explorer-layout">
       <aside class="tree-panel">
-        <div class="tree-title">Google Drive Hierarchy</div>
+        <div class="tree-title">${dateMode === 'entered' ? 'Grouped by Entered Date' : 'Google Drive Hierarchy (Bill Date)'}</div>
+        <div class="segmented-toggle" role="tablist" aria-label="Group date mode">
+          <button class="segmented-btn ${dateMode === 'bill' ? 'active' : ''}" data-folder-mode="bill" type="button">🧾 Bill Date</button>
+          <button class="segmented-btn ${dateMode === 'entered' ? 'active' : ''}" data-folder-mode="entered" type="button">📥 Entered Date</button>
+        </div>
         ${treeHtml}
       </aside>
 
@@ -681,6 +702,14 @@ function renderDateFolders(container) {
       </div>
     </div>
   `;
+
+  container.querySelectorAll('[data-folder-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.folderDateMode = btn.getAttribute('data-folder-mode');
+      state.folderSelection = { year: null, month: null, date: null };
+      renderDateFolders(container);
+    });
+  });
 
   container.querySelector('[data-select-root]')?.addEventListener('click', () => {
     state.folderSelection = { year: null, month: null, date: null };
@@ -741,7 +770,7 @@ function renderDateFolders(container) {
   });
 
   document.getElementById('folderAddBillBtn')?.addEventListener('click', () => {
-    if (sel.date) openBillFormModal(null, sel.date);
+    if (sel.date && dateMode === 'bill') openBillFormModal(null, sel.date);
     else triggerOneTapQuickScan();
   });
   document.getElementById('folderEmptyScanBtn')?.addEventListener('click', triggerOneTapQuickScan);
@@ -753,13 +782,16 @@ function getFilteredBills() {
   const f = state.filters;
   const q = f.query.trim().toLowerCase();
   let list = storage.bills.filter(b => {
+    const basisDate = f.dateBasis === 'entered' ? getBillEnteredDate(b) : (b.date || '');
     if (f.category !== 'all' && b.category !== f.category) return false;
-    if (f.month !== 'all' && !(b.date || '').startsWith(f.month)) return false;
+    if (f.month !== 'all' && !basisDate.startsWith(f.month)) return false;
+    if (f.exactDate && basisDate !== f.exactDate) return false;
     if (q) {
       const hay = [
         b.vendor,
         b.notes,
         b.date,
+        getBillEnteredDate(b),
         b.folderPath,
         getCategoryMeta(b.category).label,
         ...(b.files || []).map(x => x.name + ' ' + (x.originalName || ''))
@@ -772,6 +804,8 @@ function getFilteredBills() {
   list = [...list].sort((a, b) => {
     switch (f.sort) {
       case 'date-asc': return (a.date || '').localeCompare(b.date || '');
+      case 'entered-desc': return getBillEnteredDate(b).localeCompare(getBillEnteredDate(a)) || (b.createdAt || '').localeCompare(a.createdAt || '');
+      case 'entered-asc': return getBillEnteredDate(a).localeCompare(getBillEnteredDate(b));
       case 'amount-desc': return (Number(b.amount) || 0) - (Number(a.amount) || 0);
       case 'amount-asc': return (Number(a.amount) || 0) - (Number(b.amount) || 0);
       default: return (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || '');
@@ -781,10 +815,11 @@ function getFilteredBills() {
 }
 
 function exportBillsToCsv(bills) {
-  const headers = ['Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
+  const headers = ['Bill Date', 'Entered Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const rows = bills.map(b => [
     b.date,
+    getBillEnteredDate(b),
     b.vendor,
     Number(b.amount || 0).toFixed(2),
     b.currency || state.settings.currency,
@@ -811,7 +846,11 @@ function renderAllBills(container) {
   const f = state.filters;
   const currency = state.settings.currency || 'INR';
 
-  const monthSet = new Set(storage.bills.map(b => (b.date || '').slice(0, 7)).filter(x => x.length === 7));
+  const monthSet = new Set(
+    storage.bills
+      .map(b => ((f.dateBasis === 'entered' ? getBillEnteredDate(b) : b.date) || '').slice(0, 7))
+      .filter(x => x.length === 7)
+  );
   const monthOpts = Array.from(monthSet).sort((a, b) => b.localeCompare(a));
 
   const filtered = getFilteredBills();
@@ -819,10 +858,10 @@ function renderAllBills(container) {
 
   container.innerHTML = `
     <div class="filters-bar">
-      <input class="input" type="search" id="billSearchInput" placeholder="Search vendor, notes, date, filename..." value="${escapeHtml(f.query)}" />
-      <select class="select" id="billCatFilter">
-        <option value="all">All Categories</option>
-        ${CATEGORIES.map(c => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${c.icon} ${c.label}</option>`).join('')}
+      <input class="input" type="search" id="billSearchInput" placeholder="Search vendor, notes, bill date, entered date..." value="${escapeHtml(f.query)}" />
+      <select class="select" id="billDateBasisFilter" title="Choose which date to filter by">
+        <option value="bill" ${f.dateBasis !== 'entered' ? 'selected' : ''}>🧾 Filter: Bill Date</option>
+        <option value="entered" ${f.dateBasis === 'entered' ? 'selected' : ''}>📥 Filter: Entered Date</option>
       </select>
       <select class="select" id="billMonthFilter">
         <option value="all">All Months</option>
@@ -832,9 +871,15 @@ function renderAllBills(container) {
           return `<option value="${m}" ${f.month === m ? 'selected' : ''}>${lbl}</option>`;
         }).join('')}
       </select>
+      <select class="select" id="billCatFilter">
+        <option value="all">All Categories</option>
+        ${CATEGORIES.map(c => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${c.icon} ${c.label}</option>`).join('')}
+      </select>
       <select class="select" id="billSortFilter">
-        <option value="date-desc" ${f.sort === 'date-desc' ? 'selected' : ''}>Date: Newest</option>
-        <option value="date-asc" ${f.sort === 'date-asc' ? 'selected' : ''}>Date: Oldest</option>
+        <option value="date-desc" ${f.sort === 'date-desc' ? 'selected' : ''}>Bill Date: Newest</option>
+        <option value="date-asc" ${f.sort === 'date-asc' ? 'selected' : ''}>Bill Date: Oldest</option>
+        <option value="entered-desc" ${f.sort === 'entered-desc' ? 'selected' : ''}>Entered Date: Newest</option>
+        <option value="entered-asc" ${f.sort === 'entered-asc' ? 'selected' : ''}>Entered Date: Oldest</option>
         <option value="amount-desc" ${f.sort === 'amount-desc' ? 'selected' : ''}>Amount: High → Low</option>
         <option value="amount-asc" ${f.sort === 'amount-asc' ? 'selected' : ''}>Amount: Low → High</option>
       </select>
@@ -879,6 +924,11 @@ function renderAllBills(container) {
     if (csvBtn) csvBtn.disabled = nextFiltered.length === 0;
   });
 
+  document.getElementById('billDateBasisFilter').addEventListener('change', (e) => {
+    state.filters.dateBasis = e.target.value;
+    state.filters.month = 'all';
+    renderAllBills(container);
+  });
   document.getElementById('billCatFilter').addEventListener('change', (e) => {
     state.filters.category = e.target.value;
     renderAllBills(container);
@@ -1102,7 +1152,7 @@ function populateFormSelects() {
 function updateDrivePathPreview() {
   const dateVal = document.getElementById('billDateInput').value || getTodayISO();
   const seg = getDateFolderSegments(dateVal, storage.rootFolderName || 'Bills');
-  document.getElementById('drivePathText').textContent = `Drive Path: ${seg.pathString}/`;
+  document.getElementById('drivePathText').textContent = `Drive Folder (by Bill Date): ${seg.pathString}/`;
 }
 
 function setScanBanner(mode, message = '') {
@@ -1281,6 +1331,7 @@ function openBillFormModal(bill = null, defaultDate = null) {
   document.getElementById('submitBillBtn').textContent = bill ? 'Update in Drive' : 'Upload to Google Drive';
   document.getElementById('billIdInput').value = bill?.id || '';
   document.getElementById('billDateInput').value = bill?.date || defaultDate || getTodayISO();
+  document.getElementById('billEnteredDateInput').value = bill ? getBillEnteredDate(bill) : getTodayISO();
   document.getElementById('billCategoryInput').value = bill?.category || 'groceries';
   document.getElementById('billVendorInput').value = bill?.vendor || '';
   document.getElementById('billAmountInput').value = bill ? bill.amount : '';
@@ -1316,6 +1367,7 @@ async function handleBillFormSubmit(e) {
   const billInput = {
     id: document.getElementById('billIdInput').value || undefined,
     date: document.getElementById('billDateInput').value,
+    enteredDate: document.getElementById('billEnteredDateInput').value || getTodayISO(),
     category: document.getElementById('billCategoryInput').value,
     vendor: document.getElementById('billVendorInput').value.trim(),
     amount: parseFloat(document.getElementById('billAmountInput').value) || 0,
@@ -1376,8 +1428,12 @@ async function openBillDetailModal(bill) {
         <div class="detail-stat-val tabular" style="color:var(--primary-text);font-size:17px;">${escapeHtml(formatMoney(bill.amount, bill.currency || state.settings.currency))}</div>
       </div>
       <div class="detail-stat">
-        <div class="detail-stat-label">Bill Date</div>
+        <div class="detail-stat-label">🧾 Bill Date (On Bill)</div>
         <div class="detail-stat-val">${escapeHtml(formatReadableDate(bill.date))}</div>
+      </div>
+      <div class="detail-stat">
+        <div class="detail-stat-label">📥 Entered Date (In App)</div>
+        <div class="detail-stat-val">${escapeHtml(formatReadableDate(getBillEnteredDate(bill)))}</div>
       </div>
       <div class="detail-stat">
         <div class="detail-stat-label">Category</div>

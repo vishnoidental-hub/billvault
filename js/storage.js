@@ -150,6 +150,7 @@ export class StorageManager {
       form.append('originalName', rawFile.name || file.name || 'receipt.jpg');
       form.append('billId', billMeta.id);
       form.append('date', billMeta.date);
+      form.append('enteredDate', billMeta.enteredDate || '');
       form.append('vendor', billMeta.vendor);
       form.append('amount', String(billMeta.amount || 0));
       form.append('currency', billMeta.currency || 'INR');

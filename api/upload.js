@@ -35,11 +35,12 @@ export async function POST(request) {
       const metadata = {
         name: driveName,
         parents: [hierarchy.dateId],
-        description: `${bill.vendor} | ${bill.date} | ${bill.currency || 'INR'} ${bill.amount || 0}${bill.notes ? ' — ' + bill.notes : ''}`,
+        description: `${bill.vendor} | Bill Date: ${bill.date} | Entered: ${bill.enteredDate || bill.date} | ${bill.currency || 'INR'} ${bill.amount || 0}${bill.notes ? ' — ' + bill.notes : ''}`,
         appProperties: {
           billVault: 'true',
           billId: String(bill.id || ''),
           billDate: String(bill.date),
+          enteredDate: String(bill.enteredDate || new Date().toISOString().slice(0, 10)),
           billVendor: String(bill.vendor || '').slice(0, 100),
           billAmount: String(bill.amount || 0),
           billCurrency: String(bill.currency || 'INR'),
@@ -89,6 +90,7 @@ export async function POST(request) {
     const bill = {
       id: String(form.get('billId') || ''),
       date: String(form.get('date') || ''),
+      enteredDate: String(form.get('enteredDate') || new Date().toISOString().slice(0, 10)),
       vendor: String(form.get('vendor') || 'Bill'),
       amount: Number(form.get('amount') || 0),
       currency: String(form.get('currency') || 'INR'),
@@ -105,11 +107,12 @@ export async function POST(request) {
     const metadata = {
       name: driveName,
       parents: [hierarchy.dateId],
-      description: `${bill.vendor} | ${bill.date} | ${bill.currency} ${bill.amount}${bill.notes ? ' — ' + bill.notes : ''}`,
+      description: `${bill.vendor} | Bill Date: ${bill.date} | Entered: ${bill.enteredDate} | ${bill.currency} ${bill.amount}${bill.notes ? ' — ' + bill.notes : ''}`,
       appProperties: {
         billVault: 'true',
         billId: bill.id,
         billDate: bill.date,
+        enteredDate: bill.enteredDate,
         billVendor: bill.vendor.slice(0, 100),
         billAmount: String(bill.amount),
         billCurrency: bill.currency,

@@ -151,24 +151,28 @@
           </div>
 
           <div class="form-field">
-            <label class="form-label" for="billDateInput">Bill Date *</label>
+            <label class="form-label" for="billDateInput">Bill Date (On Bill) *</label>
             <input class="input" type="date" id="billDateInput" required />
           </div>
           <div class="form-field">
-            <label class="form-label" for="billCategoryInput">Category</label>
-            <select class="select" id="billCategoryInput"></select>
+            <label class="form-label" for="billEnteredDateInput">Entered Date (In App)</label>
+            <input class="input" type="date" id="billEnteredDateInput" required />
           </div>
 
           <div class="form-field full">
             <div class="drive-path-preview" id="drivePathPreview">
               <span>📁</span>
-              <span id="drivePathText">Bills/2026/12-December/2026-12-22</span>
+              <span id="drivePathText">Drive Folder (by Bill Date): Bills/2026/12-December/2026-12-22/</span>
             </div>
           </div>
 
-          <div class="form-field full">
+          <div class="form-field">
             <label class="form-label" for="billVendorInput">Vendor / Bill Title *</label>
             <input class="input" type="text" id="billVendorInput" placeholder="Auto-filled from bill (or type manually)" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="billCategoryInput">Category</label>
+            <select class="select" id="billCategoryInput"></select>
           </div>
 
           <div class="form-field">

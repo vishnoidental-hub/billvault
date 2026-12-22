@@ -98,9 +98,15 @@ export async function POST(request) {
       finalFiles = movedFiles;
     }
 
+    const todayISO = now.slice(0, 10);
+    const enteredDate = /^\d{4}-\d{2}-\d{2}$/.test(billInput.enteredDate || '')
+      ? billInput.enteredDate
+      : (existingBill?.enteredDate || (existingBill?.createdAt ? String(existingBill.createdAt).slice(0, 10) : todayISO));
+
     const billRecord = {
       id,
       date: billInput.date,
+      enteredDate,
       vendor: String(billInput.vendor).trim(),
       amount: Number(billInput.amount) || 0,
       currency: billInput.currency || 'INR',
