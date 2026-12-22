@@ -4,16 +4,20 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0f766e" />
-  <meta name="description" content="BillVault — Store, organize, and search bills date-wise in your Google Drive." />
+  <meta name="description" content="BillVault — Snap a bill photo to auto-detect details and store date-wise in Google Drive." />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>BillVault — Date-Wise Google Drive Bill Organizer</title>
+  <title>BillVault — Smart Date-Wise Google Drive Bill Organizer</title>
   <link rel="manifest" href="./manifest.json" />
   <link rel="icon" href="./icons/icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="./icons/icon-192.png" />
   <link rel="stylesheet" href="./css/styles.css" />
 </head>
 <body>
+  <!-- Global 1-Tap Quick Scan Inputs -->
+  <input type="file" id="quickScanCameraInput" accept="image/*" capture="environment" hidden />
+  <input type="file" id="quickScanFileInput" accept="image/*,application/pdf" multiple hidden />
+
   <div class="app-shell">
     <!-- Desktop Sidebar -->
     <aside class="sidebar" aria-label="Primary Navigation">
@@ -21,13 +25,16 @@
         <img src="./icons/icon.svg" alt="BillVault" class="brand-icon" />
         <div>
           <div class="brand-title">BillVault</div>
-          <div class="brand-sub">Date-Wise Drive Vault</div>
+          <div class="brand-sub">Smart Date-Wise Drive</div>
         </div>
       </div>
 
-      <button class="primary-cta" id="sidebarAddBillBtn" type="button">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-        Add New Bill
+      <button class="primary-cta" id="sidebarScanBillBtn" type="button">
+        <span>📷</span>
+        <span>Scan &amp; Auto-Fill Bill</span>
+      </button>
+      <button class="secondary-cta" id="sidebarAddBillBtn" type="button">
+        + Manual Bill Entry
       </button>
 
       <nav class="nav-list">
@@ -47,7 +54,7 @@
         </button>
         <button class="nav-item" data-view="settings" type="button">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-          Drive & Settings
+          Drive &amp; Settings
         </button>
       </nav>
 
@@ -90,8 +97,8 @@
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
       Folders
     </button>
-    <button class="mobile-fab" id="mobileAddBillBtn" type="button" aria-label="Add Bill">
-      <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+    <button class="mobile-fab" id="mobileScanBillBtn" type="button" aria-label="Scan Bill Camera" title="Snap bill photo to auto-fill">
+      <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
     </button>
     <button class="mobile-nav-btn" data-view="bills" type="button">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
@@ -114,6 +121,35 @@
         <input type="hidden" id="billIdInput" />
 
         <div class="form-grid">
+          <!-- Receipt Upload & Auto-Detect First! -->
+          <div class="form-field full">
+            <label class="form-label">1. Snap or Upload Bill Image (Auto-Fills Details Below)</label>
+            <div class="upload-zone" id="uploadDropZone">
+              <div style="font-size:13.5px;font-weight:650;">📷 Snap a photo or drop bill receipt here</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">Automatically detects Vendor, Date, Total Amount &amp; Category</div>
+              <div class="upload-actions">
+                <label class="btn btn-sm btn-primary" for="cameraFileInput">
+                  📷 Capture Photo
+                </label>
+                <label class="btn btn-sm" for="galleryFileInput">
+                  📎 Choose Image / PDF
+                </label>
+              </div>
+              <input type="file" id="cameraFileInput" accept="image/*" capture="environment" hidden />
+              <input type="file" id="galleryFileInput" accept="image/*,application/pdf" multiple hidden />
+            </div>
+
+            <div class="scan-status-banner" id="scanStatusBanner">
+              <div style="display:flex;align-items:center;gap:9px;">
+                <span class="spinner" id="scanSpinner"></span>
+                <span id="scanStatusText">Auto-detecting bill details...</span>
+              </div>
+              <button class="btn btn-sm" id="rescanBillBtn" type="button" style="display:none;padding:3px 9px;font-size:11.5px;">↻ Re-scan</button>
+            </div>
+
+            <div class="file-preview-list" id="formFilePreviewList"></div>
+          </div>
+
           <div class="form-field">
             <label class="form-label" for="billDateInput">Bill Date *</label>
             <input class="input" type="date" id="billDateInput" required />
@@ -132,7 +168,7 @@
 
           <div class="form-field full">
             <label class="form-label" for="billVendorInput">Vendor / Bill Title *</label>
-            <input class="input" type="text" id="billVendorInput" placeholder="e.g., FreshMart, Electricity Board, Pharmacy" required />
+            <input class="input" type="text" id="billVendorInput" placeholder="Auto-filled from bill (or type manually)" required />
           </div>
 
           <div class="form-field">
@@ -146,26 +182,7 @@
 
           <div class="form-field full">
             <label class="form-label" for="billNotesInput">Notes (optional)</label>
-            <textarea class="textarea" id="billNotesInput" placeholder="Invoice number, items purchased, warranty notes..."></textarea>
-          </div>
-
-          <div class="form-field full">
-            <label class="form-label">Bill Receipt Photo / PDF</label>
-            <div class="upload-zone" id="uploadDropZone">
-              <div style="font-size:13.5px;font-weight:600;">Drop bill photos or PDFs here</div>
-              <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">Supports JPG, PNG, WebP, SVG & PDF</div>
-              <div class="upload-actions">
-                <label class="btn btn-sm btn-primary" for="cameraFileInput">
-                  📷 Capture Photo
-                </label>
-                <label class="btn btn-sm" for="galleryFileInput">
-                  📎 Choose Files
-                </label>
-              </div>
-              <input type="file" id="cameraFileInput" accept="image/*" capture="environment" hidden />
-              <input type="file" id="galleryFileInput" accept="image/*,application/pdf" multiple hidden />
-            </div>
-            <div class="file-preview-list" id="formFilePreviewList"></div>
+            <textarea class="textarea" id="billNotesInput" placeholder="Invoice number, items purchased..."></textarea>
           </div>
         </div>
 
@@ -176,7 +193,7 @@
       </form>
       <div class="modal-footer">
         <button class="btn" id="cancelBillModalBtn" type="button">Cancel</button>
-        <button class="btn btn-primary" id="submitBillBtn" type="submit" form="billForm">Save Bill</button>
+        <button class="btn btn-primary" id="submitBillBtn" type="submit" form="billForm">Upload to Google Drive</button>
       </div>
     </div>
   </div>

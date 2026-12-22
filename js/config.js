@@ -35,7 +35,8 @@ export const PIN_KEY = 'billvault_pin_v1';
 
 export const DEFAULT_SETTINGS = {
   currency: 'INR',
-  theme: 'light'
+  theme: 'light',
+  autoUploadAfterScan: false
 };
 
 export function loadSettings() {

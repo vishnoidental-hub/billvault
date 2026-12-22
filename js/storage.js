@@ -59,6 +59,7 @@ export class StorageManager {
     this.rootFolderName = 'Bills';
     this.rootFolderId = null;
     this.account = null;
+    this.aiVisionConfigured = false;
     this.lastError = null;
     this._purgeLegacyLocalVault();
   }
@@ -113,6 +114,7 @@ export class StorageManager {
     this.rootFolderName = status.rootFolderName || 'Bills';
     this.pinRequired = Boolean(status.pinRequired);
     this.pinUnlocked = !status.pinRequired || Boolean(status.pinValid);
+    this.aiVisionConfigured = Boolean(status.aiVisionConfigured);
 
     if (!this.configured || !this.pinUnlocked) {
       this.bills = [];

@@ -1,4 +1,4 @@
-// GET /api/status — Check global Google Drive configuration status
+// GET /api/status — Check global Google Drive & AI Vision configuration status
 import { getEnvConfig } from './_drive.js';
 
 export async function GET(request) {
@@ -7,6 +7,7 @@ export async function GET(request) {
     const url = new URL(request.url);
     const pinProvided = (request.headers.get('x-billvault-pin') || '').trim();
     const pinValid = !cfg.appPin || pinProvided === cfg.appPin;
+    const aiVisionConfigured = Boolean((process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim());
 
     return Response.json({
       configured: cfg.isConfigured,
@@ -15,6 +16,7 @@ export async function GET(request) {
       rootFolderName: cfg.rootFolderName,
       pinRequired: Boolean(cfg.appPin),
       pinValid,
+      aiVisionConfigured,
       origin: url.origin
     });
   } catch (err) {

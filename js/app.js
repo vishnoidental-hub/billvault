@@ -1,4 +1,4 @@
-// BillVault Main Application Controller — Global Auto-Connected Google Drive Mode
+// BillVault Main Application Controller — Global Auto-Connected Google Drive + Smart Bill Auto-Detect
 import {
   CATEGORIES,
   CURRENCIES,
@@ -14,12 +14,14 @@ import {
 } from './config.js';
 import { StorageManager } from './storage.js';
 import { renderMonthlyChart, renderCategoryBreakdown } from './ui-charts.js';
+import { scanBillFile } from './bill-scanner.js';
 
 // ---------- State ----------
 const state = {
   settings: loadSettings(),
   view: 'overview', // 'overview' | 'folders' | 'bills' | 'settings'
   loading: true,
+  scanning: false,
   selectedChartYear: String(new Date().getFullYear()),
   folderSelection: { year: null, month: null, date: null },
   expandedYears: new Set([String(new Date().getFullYear())]),
@@ -61,6 +63,20 @@ function showToast(message, type = 'info') {
     el.style.transition = 'opacity 0.2s, transform 0.2s';
     setTimeout(() => el.remove(), 220);
   }, 3600);
+}
+
+function isMobileDevice() {
+  return /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '') || window.matchMedia('(max-width: 820px)').matches;
+}
+
+function triggerOneTapQuickScan() {
+  if (!storage.isDriveConnected()) {
+    showToast('Finish the one-time global Google Drive setup first.', 'info');
+    navigateTo('settings');
+    return;
+  }
+  const inputId = isMobileDevice() ? 'quickScanCameraInput' : 'quickScanFileInput';
+  document.getElementById(inputId)?.click();
 }
 
 function applyTheme(theme) {
@@ -132,7 +148,7 @@ function buildDateTree(bills, rootFolderName) {
   return tree;
 }
 
-// ---------- Gate Views (Loading / Passcode / One-Time Global Setup) ----------
+// ---------- Gate Views ----------
 function renderLoadingCardHtml() {
   return `
     <div class="card" style="max-width:460px;margin:48px auto;text-align:center;padding:38px 24px;">
@@ -470,18 +486,18 @@ function renderOverview(container) {
           <h2 class="card-title">Recent Bills</h2>
           <div class="card-subtitle">Latest receipts stored in Google Drive</div>
         </div>
-        <div style="display:flex;gap:8px;">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-sm" id="overviewViewAllBtn" type="button">View All →</button>
-          <button class="btn btn-sm btn-primary" id="overviewAddBillBtn" type="button">+ Add Bill</button>
+          <button class="btn btn-sm btn-primary" id="overviewScanBillBtn" type="button">📷 Scan Bill</button>
         </div>
       </div>
       ${recentBills.length > 0
         ? `<div class="bill-list">${recentBills.map(renderBillRowHtml).join('')}</div>`
         : `<div class="empty-state">
-            <div class="empty-icon">🧾</div>
-            <div class="empty-title">No bills in Google Drive yet</div>
-            <p>Snap a receipt photo or upload a PDF to organize it date-wise in your Drive.</p>
-            <button class="btn btn-primary" id="emptyAddBillBtn" type="button">+ Add Your First Bill</button>
+            <div class="empty-icon">📷</div>
+            <div class="empty-title">Snap your first bill</div>
+            <p>Click below to capture or pick a bill image — BillVault will auto-detect the vendor, date, and amount and store it in Google Drive.</p>
+            <button class="btn btn-primary" id="emptyScanBillBtn" type="button">📷 Scan &amp; Auto-Fill Bill</button>
           </div>`}
     </section>
   `;
@@ -512,8 +528,8 @@ function renderOverview(container) {
   );
 
   document.getElementById('overviewViewAllBtn')?.addEventListener('click', () => navigateTo('bills'));
-  document.getElementById('overviewAddBillBtn')?.addEventListener('click', () => openBillFormModal());
-  document.getElementById('emptyAddBillBtn')?.addEventListener('click', () => openBillFormModal());
+  document.getElementById('overviewScanBillBtn')?.addEventListener('click', triggerOneTapQuickScan);
+  document.getElementById('emptyScanBillBtn')?.addEventListener('click', triggerOneTapQuickScan);
   bindBillRowClicks(container);
 }
 
@@ -626,8 +642,8 @@ function renderDateFolders(container) {
     : `<div class="empty-state card">
         <div class="empty-icon">📂</div>
         <div class="empty-title">No bills stored in this folder yet</div>
-        <p>Add a bill to automatically create its date folder in Google Drive.</p>
-        <button class="btn btn-primary" id="folderEmptyAddBtn" type="button">+ Add Bill</button>
+        <p>Scan a bill image to automatically create its date folder in Google Drive.</p>
+        <button class="btn btn-primary" id="folderEmptyScanBtn" type="button">📷 Scan Bill</button>
       </div>`;
 
   const crumbs = [
@@ -658,7 +674,7 @@ function renderDateFolders(container) {
               ${filtered.length} bill${filtered.length === 1 ? '' : 's'} · ${escapeHtml(formatMoney(filteredTotal, currency))}
             </span>
             ${activeFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
-            <button class="btn btn-sm btn-primary" id="folderAddBillBtn" type="button">+ Add Bill${sel.date ? ' to ' + escapeHtml(sel.date) : ''}</button>
+            <button class="btn btn-sm btn-primary" id="folderAddBillBtn" type="button">📷 Scan / Add Bill</button>
           </div>
         </div>
         ${groupsHtml}
@@ -724,12 +740,15 @@ function renderDateFolders(container) {
     renderDateFolders(container);
   });
 
-  document.getElementById('folderAddBillBtn')?.addEventListener('click', () => openBillFormModal(null, sel.date || getTodayISO()));
-  document.getElementById('folderEmptyAddBtn')?.addEventListener('click', () => openBillFormModal(null, sel.date || getTodayISO()));
+  document.getElementById('folderAddBillBtn')?.addEventListener('click', () => {
+    if (sel.date) openBillFormModal(null, sel.date);
+    else triggerOneTapQuickScan();
+  });
+  document.getElementById('folderEmptyScanBtn')?.addEventListener('click', triggerOneTapQuickScan);
   bindBillRowClicks(container);
 }
 
-// ---------- VIEW 3: All Bills (Search & Filter + CSV Export) ----------
+// ---------- VIEW 3: All Bills ----------
 function getFilteredBills() {
   const f = state.filters;
   const q = f.query.trim().toLowerCase();
@@ -833,7 +852,7 @@ function renderAllBills(container) {
         : `<div class="empty-state card">
             <div class="empty-icon">🔍</div>
             <div class="empty-title">${storage.bills.length === 0 ? 'No bills stored yet' : 'No matching bills found'}</div>
-            <p>${storage.bills.length === 0 ? 'Add your first bill to upload it into Google Drive.' : 'Try clearing your search or category filter.'}</p>
+            <p>${storage.bills.length === 0 ? 'Scan your first bill image to upload it into Google Drive.' : 'Try clearing your search or category filter.'}</p>
           </div>`}
     </div>
   `;
@@ -929,8 +948,8 @@ function renderSettings(container) {
         <section class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">App Preferences & PWA</h2>
-              <div class="card-subtitle">Currency, appearance, and app installation</div>
+              <h2 class="card-title">Smart Bill Scanner &amp; Preferences</h2>
+              <div class="card-subtitle">Auto-detection, currency, appearance, and app installation</div>
             </div>
           </div>
 
@@ -948,6 +967,15 @@ function renderSettings(container) {
                 <option value="dark" ${state.settings.theme === 'dark' ? 'selected' : ''}>Dark</option>
               </select>
             </div>
+            <div class="form-field full">
+              <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13.5px;padding:8px 10px;border-radius:8px;background:var(--surface-subtle);">
+                <input type="checkbox" id="prefAutoUploadCheck" ${state.settings.autoUploadAfterScan ? 'checked' : ''} style="width:17px;height:17px;accent-color:var(--primary);" />
+                <span>
+                  <strong>Zero-Tap Auto-Upload after Scan</strong>
+                  <span style="display:block;font-size:12px;color:var(--text-muted);">Automatically upload scanned bills to Google Drive as soon as details are detected</span>
+                </span>
+              </label>
+            </div>
           </div>
 
           ${state.deferredInstallPrompt ? `
@@ -962,16 +990,28 @@ function renderSettings(container) {
         <section class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Security & Optional Passcode</h2>
-              <div class="card-subtitle">Keep your global clinic Drive protected</div>
+              <h2 class="card-title">AI Bill Vision Status</h2>
+              <div class="card-subtitle">Automatic receipt &amp; invoice reading</div>
             </div>
+            <span class="pill-badge ${storage.aiVisionConfigured ? 'drive' : 'local'}">
+              <span class="status-dot ${storage.aiVisionConfigured ? 'drive' : 'local'}"></span>
+              ${storage.aiVisionConfigured ? 'Gemini AI Vision Active' : 'Built-in OCR Active'}
+            </span>
           </div>
-          <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;margin-top:0;">
-            Your Google Drive credentials are stored exclusively on the Vercel server (never sent to browsers).
-          </p>
-          <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;">
-            <strong>Optional Clinic Passcode:</strong> To prevent strangers from accessing your bills if they guess your URL, add an <code>APP_PIN</code> variable in <strong>Vercel → Environment Variables</strong> (e.g., a 4–6 digit PIN) and redeploy. Trusted devices only enter it once.
-          </p>
+          ${storage.aiVisionConfigured ? `
+            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;margin-top:0;">
+              <strong>Gemini 2.5 Flash Vision is active!</strong> Every bill photo or PDF you snap is analyzed by AI to extract Vendor, Date, Total Amount, Currency, Category, and Invoice Notes automatically.
+            </p>
+          ` : `
+            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;margin-top:0;">
+              BillVault is currently using its <strong>built-in browser OCR</strong> to auto-fill bill details.
+            </p>
+            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;">
+              <strong>Upgrade to AI Vision (Free &amp; 10× Smarter):</strong> Get a free API key in 1 click at
+              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">Google AI Studio</a>,
+              save it in <strong>Vercel → Environment Variables</strong> as <code>GEMINI_API_KEY</code>, and redeploy. It reads handwritten clinic/medical bills, crumpled receipts, and PDFs in ~1.5 seconds!
+            </p>
+          `}
         </section>
       `}
     </div>
@@ -1012,6 +1052,17 @@ function renderSettings(container) {
     applyTheme(state.settings.theme);
   });
 
+  document.getElementById('prefAutoUploadCheck')?.addEventListener('change', (e) => {
+    state.settings.autoUploadAfterScan = e.target.checked;
+    saveSettings(state.settings);
+    showToast(
+      e.target.checked
+        ? 'Zero-tap Auto-Upload enabled!'
+        : 'Auto-Upload disabled (you can review auto-filled details before uploading).',
+      'info'
+    );
+  });
+
   document.getElementById('installPwaBtn')?.addEventListener('click', async () => {
     if (!state.deferredInstallPrompt) return;
     state.deferredInstallPrompt.prompt();
@@ -1040,7 +1091,7 @@ function renderCurrentView() {
   }
 }
 
-// ---------- Add / Edit Bill Modal ----------
+// ---------- Add / Edit Bill Modal + Smart Auto-Detect ----------
 function populateFormSelects() {
   const catSel = document.getElementById('billCategoryInput');
   catSel.innerHTML = CATEGORIES.map(c => `<option value="${c.id}">${c.icon} ${c.label}</option>`).join('');
@@ -1052,6 +1103,94 @@ function updateDrivePathPreview() {
   const dateVal = document.getElementById('billDateInput').value || getTodayISO();
   const seg = getDateFolderSegments(dateVal, storage.rootFolderName || 'Bills');
   document.getElementById('drivePathText').textContent = `Drive Path: ${seg.pathString}/`;
+}
+
+function setScanBanner(mode, message = '') {
+  const banner = document.getElementById('scanStatusBanner');
+  const spinner = document.getElementById('scanSpinner');
+  const textEl = document.getElementById('scanStatusText');
+  const rescanBtn = document.getElementById('rescanBillBtn');
+  if (!banner) return;
+
+  if (mode === 'hidden') {
+    banner.className = 'scan-status-banner';
+    rescanBtn.style.display = 'none';
+    return;
+  }
+  if (mode === 'scanning') {
+    banner.className = 'scan-status-banner visible';
+    spinner.style.display = 'inline-block';
+    textEl.textContent = message || 'Auto-detecting bill details...';
+    rescanBtn.style.display = 'none';
+    return;
+  }
+  if (mode === 'done') {
+    banner.className = 'scan-status-banner visible done';
+    spinner.style.display = 'none';
+    textEl.textContent = message || '✨ Auto-filled from bill image';
+    rescanBtn.style.display = state.pendingNewFiles.length > 0 ? 'inline-flex' : 'none';
+  }
+}
+
+async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = false) {
+  if (!file || state.scanning) return;
+  state.scanning = true;
+  setScanBanner('scanning', '✨ Auto-detecting vendor, date & total from bill...');
+
+  try {
+    const detected = await scanBillFile(
+      file,
+      state.settings.currency || 'INR',
+      (statusMsg) => setScanBanner('scanning', `✨ ${statusMsg}`)
+    );
+
+    // If modal was closed while scanning, ignore result
+    if (!document.getElementById('billFormModal').classList.contains('open')) {
+      return;
+    }
+
+    const vendorEl = document.getElementById('billVendorInput');
+    const dateEl = document.getElementById('billDateInput');
+    const amtEl = document.getElementById('billAmountInput');
+    const curEl = document.getElementById('billCurrencyInput');
+    const catEl = document.getElementById('billCategoryInput');
+    const notesEl = document.getElementById('billNotesInput');
+
+    if (detected.date && (overwriteAll || !dateEl.value)) {
+      dateEl.value = detected.date;
+      updateDrivePathPreview();
+    }
+    if (detected.vendor && (overwriteAll || !vendorEl.value.trim())) {
+      vendorEl.value = detected.vendor;
+    }
+    if (detected.amount > 0 && (overwriteAll || !amtEl.value)) {
+      amtEl.value = Number(detected.amount).toFixed(2);
+    }
+    if (detected.currency && (overwriteAll || !curEl.value)) {
+      curEl.value = detected.currency;
+    }
+    if (detected.category && (overwriteAll || catEl.value === 'groceries')) {
+      catEl.value = detected.category;
+    }
+    if (detected.notes && (overwriteAll || !notesEl.value.trim())) {
+      notesEl.value = detected.notes;
+    }
+
+    const engineLabel = detected.engine === 'ai'
+      ? '✨ Auto-filled with AI Vision'
+      : '✨ Auto-filled from receipt scan';
+    setScanBanner('done', engineLabel);
+
+    // Optional Zero-Tap Auto-Upload if enabled and valid vendor + amount were detected
+    if (fromQuickScan && state.settings.autoUploadAfterScan && vendorEl.value.trim() && Number(amtEl.value) > 0) {
+      document.getElementById('billForm').requestSubmit();
+    }
+  } catch (err) {
+    setScanBanner('hidden');
+    showToast(err.message || 'Could not auto-read bill; please fill details manually.', 'info');
+  } finally {
+    state.scanning = false;
+  }
 }
 
 function renderFormFilePreviews() {
@@ -1102,18 +1241,28 @@ function renderFormFilePreviews() {
       const idx = Number(btn.getAttribute('data-remove-new'));
       const removed = state.pendingNewFiles.splice(idx, 1)[0];
       if (removed?.previewUrl) URL.revokeObjectURL(removed.previewUrl);
+      if (state.pendingNewFiles.length === 0) setScanBanner('hidden');
       renderFormFilePreviews();
     });
   });
 }
 
-function addFilesToForm(fileList) {
-  for (const file of Array.from(fileList || [])) {
+function addFilesToForm(fileList, autoScan = true, fromQuickScan = false) {
+  const arr = Array.from(fileList || []);
+  if (arr.length === 0) return;
+  const wasEmpty = state.pendingNewFiles.length === 0 && !state.editingBill;
+
+  for (const file of arr) {
     const isImage = (file.type || '').startsWith('image/');
     const previewUrl = isImage ? URL.createObjectURL(file) : null;
     state.pendingNewFiles.push({ file, previewUrl });
   }
   renderFormFilePreviews();
+
+  if (autoScan && (wasEmpty || fromQuickScan)) {
+    const vendorEmpty = !document.getElementById('billVendorInput').value.trim();
+    runAutoDetectOnFile(arr[0], vendorEmpty || fromQuickScan, fromQuickScan);
+  }
 }
 
 function openBillFormModal(bill = null, defaultDate = null) {
@@ -1128,7 +1277,7 @@ function openBillFormModal(bill = null, defaultDate = null) {
   state.pendingNewFiles = [];
   state.removedExistingFileIds = [];
 
-  document.getElementById('billModalTitle').textContent = bill ? 'Edit Bill' : 'Add New Bill';
+  document.getElementById('billModalTitle').textContent = bill ? 'Edit Bill' : 'Scan or Add Bill';
   document.getElementById('submitBillBtn').textContent = bill ? 'Update in Drive' : 'Upload to Google Drive';
   document.getElementById('billIdInput').value = bill?.id || '';
   document.getElementById('billDateInput').value = bill?.date || defaultDate || getTodayISO();
@@ -1141,11 +1290,11 @@ function openBillFormModal(bill = null, defaultDate = null) {
   document.getElementById('galleryFileInput').value = '';
   document.getElementById('billSaveProgress').classList.remove('visible');
   document.getElementById('submitBillBtn').disabled = false;
+  setScanBanner('hidden');
 
   updateDrivePathPreview();
   renderFormFilePreviews();
   document.getElementById('billFormModal').classList.add('open');
-  setTimeout(() => document.getElementById('billVendorInput').focus(), 60);
 }
 
 function closeBillFormModal() {
@@ -1153,6 +1302,8 @@ function closeBillFormModal() {
   state.pendingNewFiles = [];
   state.removedExistingFileIds = [];
   state.editingBill = null;
+  state.scanning = false;
+  setScanBanner('hidden');
   document.getElementById('billFormModal').classList.remove('open');
 }
 
@@ -1343,8 +1494,29 @@ function bindGlobalEvents() {
     btn.addEventListener('click', () => navigateTo(btn.getAttribute('data-view')));
   });
 
+  // 1-Tap Quick Scan buttons (Sidebar + Mobile FAB)
+  document.getElementById('sidebarScanBillBtn')?.addEventListener('click', triggerOneTapQuickScan);
+  document.getElementById('mobileScanBillBtn')?.addEventListener('click', triggerOneTapQuickScan);
+
+  const handleQuickScanPicked = (e) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    openBillFormModal();
+    addFilesToForm(files, true, true);
+    e.target.value = '';
+  };
+  document.getElementById('quickScanCameraInput')?.addEventListener('change', handleQuickScanPicked);
+  document.getElementById('quickScanFileInput')?.addEventListener('change', handleQuickScanPicked);
+
+  // Manual entry button
   document.getElementById('sidebarAddBillBtn')?.addEventListener('click', () => openBillFormModal());
-  document.getElementById('mobileAddBillBtn')?.addEventListener('click', () => openBillFormModal());
+
+  // Re-scan button inside modal
+  document.getElementById('rescanBillBtn')?.addEventListener('click', () => {
+    if (state.pendingNewFiles.length > 0) {
+      runAutoDetectOnFile(state.pendingNewFiles[0].file, true, false);
+    }
+  });
 
   document.getElementById('themeToggleBtn')?.addEventListener('click', () => {
     state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
@@ -1377,11 +1549,11 @@ function bindGlobalEvents() {
   document.getElementById('billForm')?.addEventListener('submit', handleBillFormSubmit);
 
   document.getElementById('cameraFileInput')?.addEventListener('change', (e) => {
-    addFilesToForm(e.target.files);
+    addFilesToForm(e.target.files, true, false);
     e.target.value = '';
   });
   document.getElementById('galleryFileInput')?.addEventListener('change', (e) => {
-    addFilesToForm(e.target.files);
+    addFilesToForm(e.target.files, true, false);
     e.target.value = '';
   });
 
@@ -1401,7 +1573,7 @@ function bindGlobalEvents() {
     });
     dropZone.addEventListener('drop', (e) => {
       if (e.dataTransfer?.files?.length) {
-        addFilesToForm(e.dataTransfer.files);
+        addFilesToForm(e.dataTransfer.files, true, false);
       }
     });
   }

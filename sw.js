@@ -1,11 +1,12 @@
 // BillVault Service Worker — Offline App Shell Cache (never caches /api/*)
-const CACHE_NAME = 'billvault-shell-v3';
+const CACHE_NAME = 'billvault-shell-v4';
 const APP_SHELL = [
   './',
   './index.html',
   './manifest.json',
   './css/styles.css',
   './js/config.js',
+  './js/bill-scanner.js',
   './js/storage.js',
   './js/ui-charts.js',
   './js/app.js',
