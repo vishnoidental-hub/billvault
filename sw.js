@@ -1,5 +1,5 @@
 // BillVault Service Worker — Offline App Shell Cache
-const CACHE_NAME = 'billvault-shell-v1';
+const CACHE_NAME = 'billvault-shell-v2';
 const APP_SHELL = [
   './',
   './index.html',
@@ -7,7 +7,6 @@ const APP_SHELL = [
   './css/styles.css',
   './js/config.js',
   './js/drive-api.js',
-  './js/local-store.js',
   './js/storage.js',
   './js/ui-charts.js',
   './js/app.js',
@@ -39,18 +38,14 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      const fetchPromise = fetch(event.request)
-        .then((networkRes) => {
-          if (networkRes && networkRes.status === 200) {
-            const copy = networkRes.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-          }
-          return networkRes;
-        })
-        .catch(() => cached);
-
-      return cached || fetchPromise;
-    })
+    fetch(event.request)
+      .then((networkRes) => {
+        if (networkRes && networkRes.status === 200) {
+          const copy = networkRes.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+        }
+        return networkRes;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

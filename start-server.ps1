@@ -61,20 +61,25 @@ try {
             continue
         }
 
-        if ((Test-Path $FullPath -PathType Leaf)) {
-            $Ext = [System.IO.Path]::GetExtension($FullPath).ToLowerInvariant()
-            $Response.ContentType = if ($MimeTypes.ContainsKey($Ext)) { $MimeTypes[$Ext] } else { "application/octet-stream" }
-            $Response.Headers.Add("Cache-Control", "no-cache")
-            $Bytes = [System.IO.File]::ReadAllBytes($FullPath)
-            $Response.ContentLength64 = $Bytes.Length
-            $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
-            $Response.StatusCode = 200
-        } else {
-            $Response.StatusCode = 404
-            $Msg = [System.Text.Encoding]::UTF8.GetBytes("404 Not Found")
-            $Response.OutputStream.Write($Msg, 0, $Msg.Length)
+        try {
+            if ((Test-Path $FullPath -PathType Leaf)) {
+                $Ext = [System.IO.Path]::GetExtension($FullPath).ToLowerInvariant()
+                $Response.ContentType = if ($MimeTypes.ContainsKey($Ext)) { $MimeTypes[$Ext] } else { "application/octet-stream" }
+                $Response.Headers.Add("Cache-Control", "no-cache")
+                $Bytes = [System.IO.File]::ReadAllBytes($FullPath)
+                $Response.ContentLength64 = $Bytes.Length
+                $Response.StatusCode = 200
+                $Response.OutputStream.Write($Bytes, 0, $Bytes.Length)
+            } else {
+                $Response.StatusCode = 404
+                $Msg = [System.Text.Encoding]::UTF8.GetBytes("404 Not Found")
+                $Response.OutputStream.Write($Msg, 0, $Msg.Length)
+            }
+        } catch {
+            # Ignore aborted client connections so the server stays running
+        } finally {
+            try { $Response.Close() } catch {}
         }
-        $Response.Close()
     }
 } finally {
     $Listener.Stop()

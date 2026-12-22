@@ -1,15 +1,28 @@
-// Unified Storage Manager bridging Local IndexedDB Vault and Google Drive v3
+// Pure Google Drive v3 Storage Manager (No local vault / demo data)
 import { GoogleDriveClient } from './drive-api.js';
-import { LocalBillStore } from './local-store.js';
 import { getDateFolderSegments, generateId } from './config.js';
 
 export class StorageManager {
   constructor(settings) {
     this.settings = settings;
     this.drive = new GoogleDriveClient();
-    this.local = new LocalBillStore();
     this.bills = [];
     this.rootFolderId = null;
+    this._purgeLegacyLocalVault();
+  }
+
+  /**
+   * Cleans up any legacy local demo IndexedDB/flags from earlier versions
+   */
+  _purgeLegacyLocalVault() {
+    try {
+      localStorage.removeItem('billvault_demo_seeded_v1');
+      if (typeof indexedDB !== 'undefined' && indexedDB.deleteDatabase) {
+        indexedDB.deleteDatabase('billvault_local_db_v1');
+      }
+    } catch {
+      // ignore
+    }
   }
 
   updateSettings(settings) {
@@ -17,11 +30,7 @@ export class StorageManager {
   }
 
   isDriveConnected() {
-    return this.settings.mode === 'drive' && this.drive.isSignedIn();
-  }
-
-  getActiveMode() {
-    return this.isDriveConnected() ? 'drive' : 'local';
+    return this.drive.isSignedIn();
   }
 
   getUser() {
@@ -29,58 +38,44 @@ export class StorageManager {
   }
 
   async connectDrive(clientId) {
-    const profile = await this.drive.signIn(clientId);
-    this.settings.googleClientId = clientId.trim();
-    this.settings.mode = 'drive';
+    const idToUse = (clientId || this.settings.googleClientId || '').trim();
+    const profile = await this.drive.signIn(idToUse);
+    this.settings.googleClientId = idToUse;
     await this.loadBills();
     return profile;
   }
 
   disconnectDrive() {
     this.drive.signOut();
-    this.settings.mode = 'local';
+    this.bills = [];
     this.rootFolderId = null;
   }
 
   async loadBills() {
     const rootName = this.settings.rootFolderName || 'Bills';
-    if (this.isDriveConnected()) {
-      const { bills, rootFolderId } = await this.drive.loadBillsIndex(rootName);
-      this.rootFolderId = rootFolderId;
-      this.bills = bills
-        .map(b => ({
-          ...b,
-          folderPath: b.folderPath || getDateFolderSegments(b.date, rootName).pathString
-        }))
-        .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
+    if (!this.isDriveConnected()) {
+      this.bills = [];
+      this.rootFolderId = null;
       return this.bills;
     }
 
-    await this.local.seedDemoBillsIfFirstRun(this.settings.currency, rootName);
-    this.bills = await this.local.listBills(rootName);
+    const { bills, rootFolderId } = await this.drive.loadBillsIndex(rootName);
+    this.rootFolderId = rootFolderId;
+    this.bills = bills
+      .map(b => ({
+        ...b,
+        folderPath: b.folderPath || getDateFolderSegments(b.date, rootName).pathString
+      }))
+      .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
     return this.bills;
   }
 
   async saveBill(billInput, newFiles = [], removedFileIds = [], onProgress = null) {
-    const rootName = this.settings.rootFolderName || 'Bills';
-
     if (!this.isDriveConnected()) {
-      // Local mode
-      if (removedFileIds.length > 0) {
-        for (const fid of removedFileIds) {
-          await this.local.deleteFile(fid);
-        }
-      }
-      const cleanedInput = {
-        ...billInput,
-        files: (billInput.files || []).filter(f => !removedFileIds.includes(f.id) && !removedFileIds.includes(f.localFileId))
-      };
-      const saved = await this.local.saveBill(cleanedInput, newFiles, rootName);
-      await this.loadBills();
-      return saved;
+      throw new Error('Please sign in with Google Drive first to save bills.');
     }
 
-    // Google Drive mode
+    const rootName = this.settings.rootFolderName || 'Bills';
     const id = billInput.id || generateId();
     const now = new Date().toISOString();
     const existingBill = this.bills.find(b => b.id === id);
@@ -90,7 +85,9 @@ export class StorageManager {
     const hierarchy = await this.drive.ensureDateFolderHierarchy(billInput.date, rootName);
 
     // Handle removed files
-    let keptFiles = (billInput.files || []).filter(f => !removedFileIds.includes(f.id) && !removedFileIds.includes(f.driveFileId));
+    let keptFiles = (billInput.files || []).filter(
+      f => !removedFileIds.includes(f.id) && !removedFileIds.includes(f.driveFileId)
+    );
     for (const fid of removedFileIds) {
       if (onProgress) onProgress('Removing deleted attachment from Drive...');
       await this.drive.trashFile(fid);
@@ -152,13 +149,11 @@ export class StorageManager {
   }
 
   async deleteBill(billId, onProgress = null) {
-    const rootName = this.settings.rootFolderName || 'Bills';
     if (!this.isDriveConnected()) {
-      await this.local.deleteBill(billId);
-      await this.loadBills();
-      return;
+      throw new Error('Please sign in with Google Drive first.');
     }
 
+    const rootName = this.settings.rootFolderName || 'Bills';
     const bill = this.bills.find(b => b.id === billId);
     if (bill?.files) {
       for (const f of bill.files) {
@@ -175,61 +170,15 @@ export class StorageManager {
   }
 
   async getFileBlob(fileMeta) {
-    if (this.isDriveConnected() && fileMeta.driveFileId) {
-      return await this.drive.downloadFileBlob(fileMeta.driveFileId);
+    if (!this.isDriveConnected() || !fileMeta.driveFileId) {
+      throw new Error('Sign in with Google Drive to view this receipt.');
     }
-    return await this.local.getFileBlob(fileMeta.localFileId || fileMeta.id);
-  }
-
-  async getLocalBillCount() {
-    const list = await this.local.listBills(this.settings.rootFolderName);
-    return list.length;
-  }
-
-  /**
-   * Syncs all bills stored in Local Vault into Google Drive date folders
-   */
-  async syncLocalBillsToDrive(onProgress = null) {
-    if (!this.isDriveConnected()) {
-      throw new Error('Connect Google Drive first to sync local bills.');
-    }
-    const rootName = this.settings.rootFolderName || 'Bills';
-    const localBills = await this.local.listBills(rootName);
-    if (localBills.length === 0) return 0;
-
-    let synced = 0;
-    for (let i = 0; i < localBills.length; i++) {
-      const lb = localBills[i];
-      // Skip if already present by ID
-      if (this.bills.some(b => b.id === lb.id)) continue;
-
-      if (onProgress) onProgress(`Syncing "${lb.vendor}" (${i + 1}/${localBills.length})...`);
-      const fileObjs = [];
-      for (const f of (lb.files || [])) {
-        const blob = await this.local.getFileBlob(f.localFileId || f.id);
-        if (blob) {
-          fileObjs.push(new File([blob], f.originalName || f.name, { type: f.mimeType || blob.type }));
-        }
-      }
-      await this.saveBill({
-        ...lb,
-        files: []
-      }, fileObjs, [], onProgress);
-      synced++;
-    }
-    return synced;
+    return await this.drive.downloadFileBlob(fileMeta.driveFileId);
   }
 
   async rebuildDriveIndex() {
     if (!this.isDriveConnected()) throw new Error('Connect Google Drive first.');
     this.bills = await this.drive.rebuildIndexFromDrive(this.settings.rootFolderName || 'Bills');
     return this.bills.length;
-  }
-
-  async clearLocalBills() {
-    await this.local.clearAll();
-    if (!this.isDriveConnected()) {
-      this.bills = [];
-    }
   }
 }

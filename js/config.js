@@ -1,6 +1,6 @@
 // BillVault Configuration & Helpers
 
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 
 export const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -36,15 +36,19 @@ export const DEFAULT_SETTINGS = {
   googleClientId: '215765774431-hmbc2kjh6rhbkftogorg133ehs5jcbla.apps.googleusercontent.com',
   rootFolderName: 'Bills',
   currency: 'INR',
-  theme: 'light',
-  mode: 'local' // 'local' | 'drive'
+  theme: 'light'
 };
 
 export function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return { ...DEFAULT_SETTINGS };
-    return { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      googleClientId: parsed.googleClientId || DEFAULT_SETTINGS.googleClientId
+    };
   } catch {
     return { ...DEFAULT_SETTINGS };
   }

@@ -1,4 +1,4 @@
-// BillVault Main Application Controller
+// BillVault Main Application Controller (Pure Google Drive Mode)
 import {
   CATEGORIES,
   CURRENCIES,
@@ -36,7 +36,8 @@ const state = {
   pendingNewFiles: [],
   removedExistingFileIds: [],
   activePreviewUrls: [],
-  deferredInstallPrompt: null
+  deferredInstallPrompt: null,
+  isConnecting: false
 };
 
 const storage = new StorageManager(state.settings);
@@ -92,7 +93,6 @@ function getAvailableYears(bills) {
 }
 
 function buildDateTree(bills, rootFolderName) {
-  // Structure: year -> { total, count, months: Map(monthFolder -> { monthNum, monthName, total, count, dates: Map(date -> { total, count, bills, folderId }) }) }
   const tree = new Map();
   for (const b of bills) {
     const seg = getDateFolderSegments(b.date, rootFolderName);
@@ -135,6 +135,62 @@ function buildDateTree(bills, rootFolderName) {
   return tree;
 }
 
+/**
+ * One-click Google Drive Sign-In helper usable from any view
+ */
+async function triggerQuickGoogleSignIn(customClientId = null) {
+  if (state.isConnecting) return false;
+  const clientId = (customClientId || state.settings.googleClientId || '').trim();
+  if (!clientId) {
+    showToast('Please enter your Google OAuth Client ID in Drive & Settings.', 'info');
+    navigateTo('settings');
+    return false;
+  }
+
+  state.isConnecting = true;
+  try {
+    const profile = await storage.connectDrive(clientId);
+    saveSettings(state.settings);
+    updateChrome();
+    renderCurrentView();
+    showToast(`Connected Google Drive (${profile.email || profile.name})!`, 'success');
+    return true;
+  } catch (err) {
+    showToast(err.message || 'Could not sign in to Google Drive.', 'error');
+    return false;
+  } finally {
+    state.isConnecting = false;
+  }
+}
+
+// ---------- Sign-In Gate Component ----------
+function renderSignInCardHtml() {
+  const rootName = state.settings.rootFolderName || 'Bills';
+  return `
+    <div class="card" style="max-width:560px;margin:32px auto;text-align:center;padding:36px 28px;">
+      <img src="./icons/icon.svg" alt="BillVault" style="width:64px;height:64px;border-radius:16px;margin-bottom:16px;box-shadow:var(--shadow-sm);" />
+      <h2 style="margin:0 0 8px;font-size:22px;font-weight:800;letter-spacing:-0.02em;">Connect Your Google Drive</h2>
+      <p style="margin:0 0 22px;color:var(--text-secondary);font-size:14.5px;line-height:1.55;">
+        Sign in with Google to store, search, and browse your bills automatically organized into
+        <span class="mono" style="font-size:13px;color:var(--primary-text);">${escapeHtml(rootName)}/YYYY/MM-Month/YYYY-MM-DD/</span> folders in your Drive.
+      </p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+        <button class="btn btn-primary" id="heroSignInDriveBtn" type="button" style="padding:11px 22px;font-size:14.5px;">
+          Sign in with Google Drive
+        </button>
+        <button class="btn" id="heroOpenSettingsBtn" type="button">
+          Drive Settings
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function bindSignInCard(container) {
+  container.querySelector('#heroSignInDriveBtn')?.addEventListener('click', () => triggerQuickGoogleSignIn());
+  container.querySelector('#heroOpenSettingsBtn')?.addEventListener('click', () => navigateTo('settings'));
+}
+
 // ---------- Chrome & Navigation ----------
 function updateChrome() {
   const bills = storage.bills;
@@ -144,7 +200,6 @@ function updateChrome() {
   if (navBillCount) navBillCount.textContent = bills.length;
   if (navDateCount) navDateCount.textContent = uniqueDates.size;
 
-  // Nav active state
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('data-view') === state.view);
   });
@@ -162,10 +217,14 @@ function updateChrome() {
   const pill = document.getElementById('topbarModePill');
   if (isDrive) {
     pill.className = 'pill-badge drive';
+    pill.style.cursor = 'default';
     pill.innerHTML = `<span class="status-dot drive"></span> Google Drive`;
+    pill.onclick = null;
   } else {
     pill.className = 'pill-badge local';
-    pill.innerHTML = `<span class="status-dot local"></span> Local Vault`;
+    pill.style.cursor = 'pointer';
+    pill.innerHTML = `<span class="status-dot local"></span> Sign in to Drive`;
+    pill.onclick = () => triggerQuickGoogleSignIn();
   }
 
   const card = document.getElementById('sidebarStorageCard');
@@ -185,13 +244,13 @@ function updateChrome() {
     card.innerHTML = `
       <div class="storage-status-row">
         <span class="status-dot local"></span>
-        <span>Local Vault (Demo)</span>
+        <span>Not Signed In</span>
       </div>
-      <div class="storage-meta">Stored in browser IndexedDB. Connect Google Drive to save into cloud date folders.</div>
-      <button class="storage-action-btn" id="sidebarConnectBtn" type="button">Connect Google Drive →</button>
+      <div class="storage-meta">Sign in with your Google account to access your date-wise bills in Google Drive.</div>
+      <button class="storage-action-btn" id="sidebarConnectBtn" type="button">Sign in with Google →</button>
     `;
     const cBtn = document.getElementById('sidebarConnectBtn');
-    if (cBtn) cBtn.addEventListener('click', () => navigateTo('settings'));
+    if (cBtn) cBtn.addEventListener('click', () => triggerQuickGoogleSignIn());
   }
 }
 
@@ -246,11 +305,16 @@ function bindBillRowClicks(container) {
 
 // ---------- VIEW 1: Overview ----------
 function renderOverview(container) {
+  if (!storage.isDriveConnected()) {
+    container.innerHTML = renderSignInCardHtml();
+    bindSignInCard(container);
+    return;
+  }
+
   const bills = storage.bills;
   const currency = state.settings.currency || 'INR';
   const now = new Date();
   const thisMonthPrefix = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  const thisYearPrefix = String(now.getFullYear());
 
   const years = getAvailableYears(bills);
   if (!years.includes(state.selectedChartYear)) {
@@ -265,22 +329,9 @@ function renderOverview(container) {
   const avgBill = bills.length > 0 ? allSum / bills.length : 0;
   const totalFiles = bills.reduce((s, b) => s + ((b.files || []).length), 0);
 
-  const isDrive = storage.isDriveConnected();
-  const bannerHtml = !isDrive ? `
-    <div class="banner">
-      <div class="banner-text">
-        <strong>You are in Local Vault (Demo) Mode.</strong> Bills are safely stored in your browser so you can explore right away. Connect your Google Drive to automatically organize bills into <span class="mono">${escapeHtml(state.settings.rootFolderName || 'Bills')}/YYYY/MM-Month/YYYY-MM-DD/</span> folders.
-      </div>
-      <div class="banner-actions">
-        <button class="btn btn-sm btn-primary" id="bannerConnectDriveBtn" type="button">Connect Google Drive</button>
-      </div>
-    </div>
-  ` : '';
-
   const recentBills = bills.slice(0, 6);
 
   container.innerHTML = `
-    ${bannerHtml}
     <div class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label"><span>This Month (${MONTH_NAMES[now.getMonth()].slice(0, 3)})</span><span>📅</span></div>
@@ -295,7 +346,7 @@ function renderOverview(container) {
       <div class="kpi-card">
         <div class="kpi-label"><span>Bills & Files Stored</span><span>🧾</span></div>
         <div class="kpi-value tabular">${bills.length}</div>
-        <div class="kpi-sub">${totalFiles} receipt file${totalFiles === 1 ? '' : 's'} attached</div>
+        <div class="kpi-sub">${totalFiles} receipt file${totalFiles === 1 ? '' : 's'} in Drive</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label"><span>Average Bill</span><span>💡</span></div>
@@ -333,7 +384,7 @@ function renderOverview(container) {
       <div class="card-header">
         <div>
           <h2 class="card-title">Recent Bills</h2>
-          <div class="card-subtitle">Latest receipts sorted by bill date</div>
+          <div class="card-subtitle">Latest receipts stored in Google Drive</div>
         </div>
         <div style="display:flex;gap:8px;">
           <button class="btn btn-sm" id="overviewViewAllBtn" type="button">View All →</button>
@@ -344,15 +395,12 @@ function renderOverview(container) {
         ? `<div class="bill-list">${recentBills.map(renderBillRowHtml).join('')}</div>`
         : `<div class="empty-state">
             <div class="empty-icon">🧾</div>
-            <div class="empty-title">No bills stored yet</div>
-            <p>Snap a receipt photo or upload a PDF to organize it date-wise.</p>
+            <div class="empty-title">No bills in Google Drive yet</div>
+            <p>Snap a receipt photo or upload a PDF to organize it date-wise in your Drive.</p>
             <button class="btn btn-primary" id="emptyAddBillBtn" type="button">+ Add Your First Bill</button>
           </div>`}
     </section>
   `;
-
-  const bannerBtn = document.getElementById('bannerConnectDriveBtn');
-  if (bannerBtn) bannerBtn.addEventListener('click', () => navigateTo('settings'));
 
   const yearSel = document.getElementById('chartYearSelect');
   yearSel.addEventListener('change', (e) => {
@@ -388,16 +436,20 @@ function renderOverview(container) {
 
 // ---------- VIEW 2: Date-Wise Folder Explorer ----------
 function renderDateFolders(container) {
+  if (!storage.isDriveConnected()) {
+    container.innerHTML = renderSignInCardHtml();
+    bindSignInCard(container);
+    return;
+  }
+
   const bills = storage.bills;
   const rootName = state.settings.rootFolderName || 'Bills';
   const currency = state.settings.currency || 'INR';
   const tree = buildDateTree(bills, rootName);
   const sel = state.folderSelection;
 
-  // Build sorted years
   const sortedYears = Array.from(tree.values()).sort((a, b) => b.year.localeCompare(a.year));
 
-  // Filter bills matching current folder selection
   let filtered = bills;
   let activeFolderId = storage.rootFolderId;
   if (sel.year) {
@@ -414,7 +466,6 @@ function renderDateFolders(container) {
 
   const filteredTotal = filtered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
 
-  // Build Tree HTML
   let treeHtml = `
     <button class="tree-node-btn ${!sel.year ? 'active' : ''}" data-select-root="1" type="button">
       <span>🗂️</span>
@@ -470,7 +521,6 @@ function renderDateFolders(container) {
     treeHtml += `</div>`;
   }
 
-  // Group filtered bills by exact date
   const dateGroups = new Map();
   for (const b of filtered) {
     if (!dateGroups.has(b.date)) dateGroups.set(b.date, []);
@@ -496,12 +546,11 @@ function renderDateFolders(container) {
       }).join('')
     : `<div class="empty-state card">
         <div class="empty-icon">📂</div>
-        <div class="empty-title">This folder has no bills yet</div>
+        <div class="empty-title">No bills stored in this folder yet</div>
         <p>Add a bill to automatically create its date folder in Google Drive.</p>
         <button class="btn btn-primary" id="folderEmptyAddBtn" type="button">+ Add Bill</button>
       </div>`;
 
-  // Breadcrumb
   const crumbs = [
     `<button class="crumb-btn" data-crumb="root" type="button">📁 ${escapeHtml(rootName)}</button>`
   ];
@@ -529,7 +578,7 @@ function renderDateFolders(container) {
             <span class="tabular" style="font-size:13px;font-weight:700;color:var(--text-secondary);">
               ${filtered.length} bill${filtered.length === 1 ? '' : 's'} · ${escapeHtml(formatMoney(filteredTotal, currency))}
             </span>
-            ${storage.isDriveConnected() && activeFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+            ${activeFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
             <button class="btn btn-sm btn-primary" id="folderAddBillBtn" type="button">+ Add Bill${sel.date ? ' to ' + escapeHtml(sel.date) : ''}</button>
           </div>
         </div>
@@ -538,7 +587,6 @@ function renderDateFolders(container) {
     </div>
   `;
 
-  // Bind tree clicks
   container.querySelector('[data-select-root]')?.addEventListener('click', () => {
     state.folderSelection = { year: null, month: null, date: null };
     renderDateFolders(container);
@@ -584,7 +632,6 @@ function renderDateFolders(container) {
     });
   });
 
-  // Breadcrumb clicks
   container.querySelector('[data-crumb="root"]')?.addEventListener('click', () => {
     state.folderSelection = { year: null, month: null, date: null };
     renderDateFolders(container);
@@ -661,10 +708,15 @@ function exportBillsToCsv(bills) {
 }
 
 function renderAllBills(container) {
+  if (!storage.isDriveConnected()) {
+    container.innerHTML = renderSignInCardHtml();
+    bindSignInCard(container);
+    return;
+  }
+
   const f = state.filters;
   const currency = state.settings.currency || 'INR';
 
-  // Unique YYYY-MM options from existing bills
   const monthSet = new Set(storage.bills.map(b => (b.date || '').slice(0, 7)).filter(x => x.length === 7));
   const monthOpts = Array.from(monthSet).sort((a, b) => b.localeCompare(a));
 
@@ -705,8 +757,8 @@ function renderAllBills(container) {
         ? `<div class="bill-list">${filtered.map(renderBillRowHtml).join('')}</div>`
         : `<div class="empty-state card">
             <div class="empty-icon">🔍</div>
-            <div class="empty-title">No matching bills found</div>
-            <p>Try clearing your search or category filter, or add a new bill.</p>
+            <div class="empty-title">${storage.bills.length === 0 ? 'No bills stored yet' : 'No matching bills found'}</div>
+            <p>${storage.bills.length === 0 ? 'Add your first bill to upload it into Google Drive.' : 'Try clearing your search or category filter.'}</p>
           </div>`}
     </div>
   `;
@@ -714,7 +766,6 @@ function renderAllBills(container) {
   const searchInput = document.getElementById('billSearchInput');
   searchInput.addEventListener('input', (e) => {
     state.filters.query = e.target.value;
-    // Update list without losing focus in search box
     const nextFiltered = getFilteredBills();
     const nextSum = nextFiltered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
     const listArea = document.getElementById('allBillsListArea');
@@ -753,11 +804,10 @@ function renderAllBills(container) {
 }
 
 // ---------- VIEW 4: Settings & Google Drive Setup ----------
-async function renderSettings(container) {
+function renderSettings(container) {
   const isDrive = storage.isDriveConnected();
   const user = storage.getUser();
   const origin = window.location.origin;
-  const localCount = await storage.getLocalBillCount();
 
   container.innerHTML = `
     <div class="settings-grid">
@@ -770,7 +820,7 @@ async function renderSettings(container) {
             </div>
             <span class="pill-badge ${isDrive ? 'drive' : 'local'}">
               <span class="status-dot ${isDrive ? 'drive' : 'local'}"></span>
-              ${isDrive ? 'Connected' : 'Not Connected'}
+              ${isDrive ? 'Connected' : 'Not Signed In'}
             </span>
           </div>
 
@@ -797,11 +847,9 @@ async function renderSettings(container) {
               <button class="btn btn-primary" id="connectDriveBtn" type="button">Sign in & Connect Google Drive</button>
               <button class="btn" id="saveDriveConfigBtn" type="button">Save Settings</button>
             ` : `
-              <button class="btn btn-primary" id="syncLocalToDriveBtn" type="button" ${localCount === 0 ? 'disabled' : ''}>
-                ☁️ Sync ${localCount} Local Bill${localCount === 1 ? '' : 's'} to Drive
-              </button>
+              <button class="btn" id="saveDriveConfigBtn" type="button">Save Folder Name</button>
               <button class="btn" id="rebuildIndexBtn" type="button">🔄 Rebuild Drive Index</button>
-              <button class="btn btn-danger" id="disconnectDriveBtn" type="button">Disconnect</button>
+              <button class="btn btn-danger" id="disconnectDriveBtn" type="button">Sign Out</button>
             `}
           </div>
 
@@ -815,7 +863,7 @@ async function renderSettings(container) {
           <div class="card-header">
             <div>
               <h2 class="card-title">App Preferences & PWA</h2>
-              <div class="card-subtitle">Currency, appearance, and offline installation</div>
+              <div class="card-subtitle">Currency, appearance, and app installation</div>
             </div>
           </div>
 
@@ -835,54 +883,43 @@ async function renderSettings(container) {
             </div>
           </div>
 
-          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
-            ${state.deferredInstallPrompt ? `<button class="btn btn-primary" id="installPwaBtn" type="button">📲 Install BillVault App</button>` : ''}
-            <button class="btn btn-danger" id="clearLocalVaultBtn" type="button">Clear Local Demo Vault (${localCount})</button>
-          </div>
+          ${state.deferredInstallPrompt ? `
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:16px;">
+              <button class="btn btn-primary" id="installPwaBtn" type="button">📲 Install BillVault App</button>
+            </div>
+          ` : ''}
         </section>
       </div>
 
       <section class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">5-Minute Google Drive Setup Guide</h2>
-            <div class="card-subtitle">One-time free Google Cloud configuration for your own private Drive</div>
+            <h2 class="card-title">Google Drive Setup Reference</h2>
+            <div class="card-subtitle">Your Authorized JavaScript origin and privacy details</div>
           </div>
         </div>
         <ol class="setup-steps">
           <li class="setup-step">
             <span class="step-num">1</span>
-            <div>Open <a href="https://console.cloud.google.com/" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">Google Cloud Console</a> and create a new project (e.g. <strong>BillVault</strong>).</div>
+            <div>Enable <strong>Google Drive API</strong> in <a href="https://console.cloud.google.com/" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">Google Cloud Console</a>.</div>
           </li>
           <li class="setup-step">
             <span class="step-num">2</span>
-            <div>Go to <strong>APIs &amp; Services → Library</strong>, search for <strong>Google Drive API</strong>, and click <strong>Enable</strong>.</div>
+            <div>Add your Gmail under <strong>Google Auth Platform → Audience → Test users</strong>.</div>
           </li>
           <li class="setup-step">
             <span class="step-num">3</span>
-            <div>Go to <strong>Google Auth Platform (OAuth consent screen)</strong> → Choose <strong>External</strong> → Fill App Name (<code>BillVault</code>) and your email → Under <strong>Audience / Test users</strong>, add your Gmail address.</div>
-          </li>
-          <li class="setup-step">
-            <span class="step-num">4</span>
-            <div>Go to <strong>Clients / Credentials → Create OAuth client ID</strong> → Application type: <strong>Web application</strong>.</div>
-          </li>
-          <li class="setup-step">
-            <span class="step-num">5</span>
             <div>
-              Under <strong>Authorized JavaScript origins</strong>, add this exact URL:
+              Under <strong>Authorized JavaScript origins</strong> for your Web OAuth Client, ensure this exact URL is listed:
               <div class="copy-box">
                 <code id="originCodeText">${escapeHtml(origin)}</code>
                 <button class="btn btn-sm" id="copyOriginBtn" type="button">Copy</button>
               </div>
             </div>
           </li>
-          <li class="setup-step">
-            <span class="step-num">6</span>
-            <div>Copy the generated <strong>Client ID</strong> (ending in <code>.apps.googleusercontent.com</code>), paste it on the left, and click <strong>Sign in &amp; Connect Google Drive</strong>!</div>
-          </li>
         </ol>
         <div style="margin-top:16px;padding:12px;border-radius:10px;background:var(--surface-subtle);font-size:12.5px;color:var(--text-secondary);line-height:1.5;">
-          <strong>Privacy First:</strong> BillVault requests only the least-privilege <code>drive.file</code> scope — it can only see and organize folders/files created by BillVault itself, never your other Drive files. Your data goes straight from your browser to Google Drive with no third-party server.
+          <strong>Privacy First:</strong> BillVault requests only the least-privilege <code>drive.file</code> scope — it only sees folders and files created by BillVault, and uploads straight from your browser to Google Drive with no third-party server.
         </div>
       </section>
     </div>
@@ -909,7 +946,9 @@ async function renderSettings(container) {
     state.settings.rootFolderName = document.getElementById('rootFolderInput').value.trim() || 'Bills';
     saveSettings(state.settings);
     storage.updateSettings(state.settings);
-    await storage.loadBills();
+    if (storage.isDriveConnected()) {
+      await storage.loadBills();
+    }
     updateChrome();
     showToast('Drive settings saved.', 'success');
   });
@@ -927,7 +966,7 @@ async function renderSettings(container) {
     storage.updateSettings(state.settings);
 
     try {
-      setProgress(true, 'Signing in with Google and loading your Drive vault...');
+      setProgress(true, 'Signing in with Google and loading your Drive bills...');
       const profile = await storage.connectDrive(clientId);
       saveSettings(state.settings);
       updateChrome();
@@ -940,27 +979,11 @@ async function renderSettings(container) {
     }
   });
 
-  document.getElementById('disconnectDriveBtn')?.addEventListener('click', async () => {
+  document.getElementById('disconnectDriveBtn')?.addEventListener('click', () => {
     storage.disconnectDrive();
-    saveSettings(state.settings);
-    await storage.loadBills();
     updateChrome();
-    showToast('Disconnected from Google Drive. Switched to Local Vault.', 'info');
+    showToast('Signed out of Google Drive.', 'info');
     renderSettings(container);
-  });
-
-  document.getElementById('syncLocalToDriveBtn')?.addEventListener('click', async () => {
-    try {
-      setProgress(true, 'Syncing local bills to Google Drive date folders...');
-      const count = await storage.syncLocalBillsToDrive(msg => setProgress(true, msg));
-      updateChrome();
-      showToast(count > 0 ? `Synced ${count} bill(s) to Google Drive!` : 'All local bills are already in Drive.', 'success');
-      renderSettings(container);
-    } catch (err) {
-      showToast(err.message || 'Sync failed.', 'error');
-    } finally {
-      setProgress(false);
-    }
   });
 
   document.getElementById('rebuildIndexBtn')?.addEventListener('click', async () => {
@@ -996,14 +1019,6 @@ async function renderSettings(container) {
     const { outcome } = await state.deferredInstallPrompt.userChoice;
     state.deferredInstallPrompt = null;
     if (outcome === 'accepted') showToast('BillVault installed!', 'success');
-    renderSettings(container);
-  });
-
-  document.getElementById('clearLocalVaultBtn')?.addEventListener('click', async () => {
-    if (!confirm('Clear all bills stored in the browser Local Vault? (This does NOT affect Google Drive.)')) return;
-    await storage.clearLocalBills();
-    updateChrome();
-    showToast('Local Vault cleared.', 'info');
     renderSettings(container);
   });
 }
@@ -1054,7 +1069,7 @@ function renderFormFilePreviews() {
         </div>
         <div class="file-thumb-info">
           <div class="file-thumb-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</div>
-          <div style="color:var(--text-muted);">${formatFileSize(f.size)} · Saved</div>
+          <div style="color:var(--text-muted);">${formatFileSize(f.size)} · In Drive</div>
         </div>
         <button class="file-thumb-remove" type="button" data-remove-existing="${escapeHtml(f.driveFileId || f.id)}" title="Remove">✕</button>
       </div>
@@ -1102,14 +1117,19 @@ function addFilesToForm(fileList) {
   renderFormFilePreviews();
 }
 
-function openBillFormModal(bill = null, defaultDate = null) {
+async function openBillFormModal(bill = null, defaultDate = null) {
+  if (!storage.isDriveConnected()) {
+    const ok = await triggerQuickGoogleSignIn();
+    if (!ok) return;
+  }
+
   state.editingBill = bill;
   state.pendingNewFiles.forEach(p => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
   state.pendingNewFiles = [];
   state.removedExistingFileIds = [];
 
   document.getElementById('billModalTitle').textContent = bill ? 'Edit Bill' : 'Add New Bill';
-  document.getElementById('submitBillBtn').textContent = bill ? 'Update Bill' : (storage.isDriveConnected() ? 'Upload to Google Drive' : 'Save Bill');
+  document.getElementById('submitBillBtn').textContent = bill ? 'Update in Drive' : 'Upload to Google Drive';
   document.getElementById('billIdInput').value = bill?.id || '';
   document.getElementById('billDateInput').value = bill?.date || defaultDate || getTodayISO();
   document.getElementById('billCategoryInput').value = bill?.category || 'groceries';
@@ -1161,9 +1181,7 @@ async function handleBillFormSubmit(e) {
 
   submitBtn.disabled = true;
   progressBar.classList.add('visible');
-  progressText.textContent = storage.isDriveConnected()
-    ? 'Uploading bill to Google Drive...'
-    : 'Saving bill to Local Vault...';
+  progressText.textContent = 'Uploading bill to Google Drive...';
 
   try {
     const newFiles = state.pendingNewFiles.map(x => x.file);
@@ -1174,7 +1192,6 @@ async function handleBillFormSubmit(e) {
       (msg) => { progressText.textContent = msg; }
     );
 
-    // Ensure the saved bill's year/month is expanded in Date Folders
     const seg = getDateFolderSegments(saved.date, state.settings.rootFolderName || 'Bills');
     state.expandedYears.add(seg.year);
     state.expandedMonths.add(`${seg.year}/${seg.month}`);
@@ -1182,14 +1199,9 @@ async function handleBillFormSubmit(e) {
     closeBillFormModal();
     updateChrome();
     renderCurrentView();
-    showToast(
-      storage.isDriveConnected()
-        ? `Saved "${saved.vendor}" to Drive folder ${saved.folderPath}!`
-        : `Saved "${saved.vendor}" into ${saved.folderPath}.`,
-      'success'
-    );
+    showToast(`Saved "${saved.vendor}" to Drive folder ${saved.folderPath}!`, 'success');
   } catch (err) {
-    showToast(err.message || 'Failed to save bill.', 'error');
+    showToast(err.message || 'Failed to save bill to Google Drive.', 'error');
     submitBtn.disabled = false;
     progressBar.classList.remove('visible');
   }
@@ -1237,7 +1249,7 @@ async function openBillDetailModal(bill) {
       ` : ''}
       <div class="preview-stage" id="detailPreviewStage">
         <div style="display:flex;align-items:center;gap:10px;color:var(--text-muted);">
-          <span class="spinner"></span> Loading receipt preview...
+          <span class="spinner"></span> Loading receipt preview from Google Drive...
         </div>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12.5px;color:var(--text-muted);" id="detailFileActions"></div>
@@ -1250,7 +1262,7 @@ async function openBillDetailModal(bill) {
 
   footer.innerHTML = `
     <button class="btn btn-danger" id="detailDeleteBtn" type="button" style="margin-right:auto;">Delete</button>
-    ${bill.folderId && storage.isDriveConnected() ? `<a class="btn" href="https://drive.google.com/drive/folders/${encodeURIComponent(bill.folderId)}" target="_blank" rel="noopener">Open Date Folder ↗</a>` : ''}
+    ${bill.folderId ? `<a class="btn" href="https://drive.google.com/drive/folders/${encodeURIComponent(bill.folderId)}" target="_blank" rel="noopener">Open Date Folder ↗</a>` : ''}
     <button class="btn" id="detailEditBtn" type="button">Edit Bill</button>
     <button class="btn btn-primary" id="detailCloseOkBtn" type="button">Done</button>
   `;
@@ -1263,7 +1275,7 @@ async function openBillDetailModal(bill) {
     openBillFormModal(bill);
   });
   document.getElementById('detailDeleteBtn').addEventListener('click', async () => {
-    if (!confirm(`Delete bill "${bill.vendor}" (${bill.date})?${storage.isDriveConnected() ? ' Attached files will be moved to Google Drive Trash.' : ''}`)) return;
+    if (!confirm(`Delete bill "${bill.vendor}" (${bill.date})? Attached files will be moved to Google Drive Trash.`)) return;
     try {
       await storage.deleteBill(bill.id);
       closeBillDetailModal();
@@ -1285,7 +1297,7 @@ async function openBillDetailModal(bill) {
     try {
       const blob = await storage.getFileBlob(f);
       if (!blob) {
-        stage.innerHTML = `<div style="color:var(--text-muted);padding:20px;text-align:center;">File preview unavailable locally.</div>`;
+        stage.innerHTML = `<div style="color:var(--text-muted);padding:20px;text-align:center;">File preview unavailable.</div>`;
         return;
       }
       const url = URL.createObjectURL(blob);
@@ -1331,16 +1343,13 @@ function closeBillDetailModal() {
 
 // ---------- Initialization ----------
 function bindGlobalEvents() {
-  // Navigation
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.addEventListener('click', () => navigateTo(btn.getAttribute('data-view')));
   });
 
-  // Add Bill triggers
   document.getElementById('sidebarAddBillBtn')?.addEventListener('click', () => openBillFormModal());
   document.getElementById('mobileAddBillBtn')?.addEventListener('click', () => openBillFormModal());
 
-  // Theme toggle
   document.getElementById('themeToggleBtn')?.addEventListener('click', () => {
     state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
     saveSettings(state.settings);
@@ -1349,19 +1358,21 @@ function bindGlobalEvents() {
     if (themeSel) themeSel.value = state.settings.theme;
   });
 
-  // Refresh
   document.getElementById('refreshBtn')?.addEventListener('click', async () => {
+    if (!storage.isDriveConnected()) {
+      await triggerQuickGoogleSignIn();
+      return;
+    }
     try {
       await storage.loadBills();
       updateChrome();
       renderCurrentView();
-      showToast('Bills refreshed.', 'info');
+      showToast('Synced latest bills from Google Drive.', 'info');
     } catch (err) {
       showToast(err.message || 'Refresh failed.', 'error');
     }
   });
 
-  // Bill Form Modal
   document.getElementById('closeBillModalBtn')?.addEventListener('click', closeBillFormModal);
   document.getElementById('cancelBillModalBtn')?.addEventListener('click', closeBillFormModal);
   document.getElementById('billDateInput')?.addEventListener('change', updateDrivePathPreview);
@@ -1376,7 +1387,6 @@ function bindGlobalEvents() {
     e.target.value = '';
   });
 
-  // Drag & Drop zone
   const dropZone = document.getElementById('uploadDropZone');
   if (dropZone) {
     ['dragenter', 'dragover'].forEach(evt => {
@@ -1398,10 +1408,8 @@ function bindGlobalEvents() {
     });
   }
 
-  // Detail Modal close
   document.getElementById('closeDetailModalBtn')?.addEventListener('click', closeBillDetailModal);
 
-  // Backdrop click / Escape to close modals
   document.getElementById('billFormModal')?.addEventListener('click', (e) => {
     if (e.target.id === 'billFormModal') closeBillFormModal();
   });
@@ -1415,7 +1423,6 @@ function bindGlobalEvents() {
     }
   });
 
-  // PWA Install Prompt
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     state.deferredInstallPrompt = e;
@@ -1428,7 +1435,6 @@ async function init() {
   populateFormSelects();
   bindGlobalEvents();
 
-  // Register Service Worker for PWA offline app shell
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
@@ -1436,15 +1442,10 @@ async function init() {
   try {
     await storage.loadBills();
   } catch (err) {
-    // If Google Drive token expired on reload, fall back gracefully to local mode
-    state.settings.mode = 'local';
-    saveSettings(state.settings);
-    storage.updateSettings(state.settings);
-    await storage.loadBills();
-    showToast(err.message || 'Switched to Local Vault.', 'info');
+    storage.disconnectDrive();
+    showToast(err.message || 'Please sign in with Google Drive.', 'info');
   }
 
-  // Auto-expand current year & month in Date Folders
   const todaySeg = getDateFolderSegments(getTodayISO(), state.settings.rootFolderName || 'Bills');
   state.expandedYears.add(todaySeg.year);
   state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
