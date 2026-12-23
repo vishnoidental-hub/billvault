@@ -1040,28 +1040,39 @@ function renderSettings(container) {
         <section class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">AI Bill Vision Status</h2>
-              <div class="card-subtitle">Automatic receipt &amp; invoice reading</div>
+              <h2 class="card-title">Gemini 3 AI Bill Vision (Global)</h2>
+              <div class="card-subtitle">High-accuracy accountant-grade invoice &amp; receipt reader</div>
             </div>
             <span class="pill-badge ${storage.aiVisionConfigured ? 'drive' : 'local'}">
               <span class="status-dot ${storage.aiVisionConfigured ? 'drive' : 'local'}"></span>
-              ${storage.aiVisionConfigured ? 'Gemini AI Vision Active' : 'Built-in OCR Active'}
+              ${storage.aiVisionConfigured ? `Active (${escapeHtml(storage.aiModel || 'Gemini 3')})` : 'Key Needed'}
             </span>
           </div>
-          ${storage.aiVisionConfigured ? `
-            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;margin-top:0;">
-              <strong>Gemini 2.5 Flash Vision is active!</strong> Every bill photo or PDF you snap is analyzed by AI to extract Vendor, Date, Total Amount, Currency, Category, and Invoice Notes automatically.
-            </p>
-          ` : `
-            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;margin-top:0;">
-              BillVault is currently using its <strong>built-in browser OCR</strong> to auto-fill bill details.
-            </p>
-            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.6;">
-              <strong>Upgrade to AI Vision (Free &amp; 10× Smarter):</strong> Get a free API key in 1 click at
-              <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">Google AI Studio</a>,
-              save it in <strong>Vercel → Environment Variables</strong> as <code>GEMINI_API_KEY</code>, and redeploy. It reads handwritten clinic/medical bills, crumpled receipts, and PDFs in ~1.5 seconds!
-            </p>
-          `}
+          <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.55;margin-top:0;">
+            ${storage.aiVisionConfigured
+              ? '<strong>Gemini 3 AI Vision is active globally across all devices!</strong> Low-accuracy browser OCR has been completely removed.'
+              : 'Paste your free Gemini API key once below (from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">aistudio.google.com/apikey</a>). It saves privately inside your Google Drive and activates AI Vision globally on every device immediately — <strong>no Vercel redeploy needed!</strong>'}
+          </p>
+
+          <div class="form-grid">
+            <div class="form-field full">
+              <label class="form-label" for="settingsGeminiKeyInput">Global Gemini API Key ${storage.aiVisionConfigured ? '(leave blank to keep existing key, or paste new key)' : '*'}</label>
+              <input class="input mono" type="password" id="settingsGeminiKeyInput" placeholder="AIzaSy..." />
+            </div>
+            <div class="form-field full">
+              <label class="form-label" for="settingsAiPrecisionSelect">AI Vision Model Tier</label>
+              <select class="select" id="settingsAiPrecisionSelect">
+                <option value="high" ${storage.aiPrecisionMode !== 'pro' ? 'selected' : ''}>⚡ Gemini 3.8 Flash (Recommended — Fast Frontier Vision)</option>
+                <option value="pro" ${storage.aiPrecisionMode === 'pro' ? 'selected' : ''}>🧠 Gemini 3.1 Pro (Maximum Deep Reasoning for Complex/Handwritten Bills)</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
+            <button class="btn btn-primary" id="saveGlobalAiConfigBtn" type="button">
+              ${storage.aiVisionConfigured ? 'Update Global AI Settings' : 'Verify & Activate AI Vision Globally'}
+            </button>
+          </div>
         </section>
       `}
     </div>
@@ -1084,6 +1095,25 @@ function renderSettings(container) {
       showToast(`Rebuilt index with ${total} bill(s) from Google Drive.`, 'success');
     } catch (err) {
       showToast(err.message || 'Failed to rebuild Drive index.', 'error');
+    } finally {
+      setProgress(false);
+    }
+  });
+
+  document.getElementById('saveGlobalAiConfigBtn')?.addEventListener('click', async () => {
+    const apiKey = document.getElementById('settingsGeminiKeyInput')?.value.trim() || '';
+    const precisionMode = document.getElementById('settingsAiPrecisionSelect')?.value || 'high';
+    if (!storage.aiVisionConfigured && !apiKey) {
+      showToast('Please paste your Gemini API key (starts with AIzaSy...).', 'error');
+      return;
+    }
+    try {
+      setProgress(true, 'Verifying Gemini API key with Google AI...');
+      const res = await storage.saveGlobalAiConfig({ apiKey, precisionMode });
+      showToast(`Activated Gemini AI Vision globally (${res.verifiedModel})!`, 'success');
+      renderSettings(container);
+    } catch (err) {
+      showToast(err.message || 'Could not verify Gemini API key.', 'error');
     } finally {
       setProgress(false);
     }
@@ -1170,22 +1200,43 @@ function setScanBanner(mode, message = '') {
   if (mode === 'scanning') {
     banner.className = 'scan-status-banner visible';
     spinner.style.display = 'inline-block';
-    textEl.textContent = message || 'Auto-detecting bill details...';
+    textEl.textContent = message || 'Reading bill with Gemini 3 AI Vision...';
     rescanBtn.style.display = 'none';
+    return;
+  }
+  if (mode === 'error') {
+    banner.className = 'scan-status-banner visible error';
+    spinner.style.display = 'none';
+    textEl.textContent = message || 'AI Vision scan failed.';
+    rescanBtn.style.display = state.pendingNewFiles.length > 0 ? 'inline-flex' : 'none';
     return;
   }
   if (mode === 'done') {
     banner.className = 'scan-status-banner visible done';
     spinner.style.display = 'none';
-    textEl.textContent = message || '✨ Auto-filled from bill image';
+    textEl.textContent = message || '✨ Auto-filled with Gemini 3 AI Vision';
     rescanBtn.style.display = state.pendingNewFiles.length > 0 ? 'inline-flex' : 'none';
+  }
+}
+
+function syncInlineAiSetupVisibility() {
+  const box = document.getElementById('inlineAiSetupBox');
+  if (box) {
+    box.style.display = storage.aiVisionConfigured ? 'none' : 'block';
   }
 }
 
 async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = false) {
   if (!file || state.scanning) return;
+  if (!storage.aiVisionConfigured) {
+    syncInlineAiSetupVisibility();
+    setScanBanner('error', '⚠️ Paste your Gemini API key below once to activate accurate AI Bill Vision.');
+    document.getElementById('inlineGeminiKeyInput')?.focus();
+    return;
+  }
+
   state.scanning = true;
-  setScanBanner('scanning', '✨ Auto-detecting vendor, date & total from bill...');
+  setScanBanner('scanning', '✨ Reading bill with Gemini 3 AI Vision...');
 
   try {
     const detected = await scanBillFile(
@@ -1194,7 +1245,6 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
       (statusMsg) => setScanBanner('scanning', `✨ ${statusMsg}`)
     );
 
-    // If modal was closed while scanning, ignore result
     if (!document.getElementById('billFormModal').classList.contains('open')) {
       return;
     }
@@ -1226,18 +1276,17 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
       notesEl.value = detected.notes;
     }
 
-    const engineLabel = detected.engine === 'ai'
-      ? '✨ Auto-filled with AI Vision'
-      : '✨ Auto-filled from receipt scan';
-    setScanBanner('done', engineLabel);
+    setScanBanner('done', `✨ Verified & auto-filled by ${detected.engine}`);
 
-    // Optional Zero-Tap Auto-Upload if enabled and valid vendor + amount were detected
     if (fromQuickScan && state.settings.autoUploadAfterScan && vendorEl.value.trim() && Number(amtEl.value) > 0) {
       document.getElementById('billForm').requestSubmit();
     }
   } catch (err) {
-    setScanBanner('hidden');
-    showToast(err.message || 'Could not auto-read bill; please fill details manually.', 'info');
+    if (err.code === 'NO_GEMINI_KEY') {
+      storage.aiVisionConfigured = false;
+      syncInlineAiSetupVisibility();
+    }
+    setScanBanner('error', `⚠️ ${err.message || 'AI Vision could not read this bill.'}`);
   } finally {
     state.scanning = false;
   }
@@ -1342,6 +1391,7 @@ function openBillFormModal(bill = null, defaultDate = null) {
   document.getElementById('billSaveProgress').classList.remove('visible');
   document.getElementById('submitBillBtn').disabled = false;
   setScanBanner('hidden');
+  syncInlineAiSetupVisibility();
 
   updateDrivePathPreview();
   renderFormFilePreviews();
@@ -1571,6 +1621,35 @@ function bindGlobalEvents() {
   document.getElementById('rescanBillBtn')?.addEventListener('click', () => {
     if (state.pendingNewFiles.length > 0) {
       runAutoDetectOnFile(state.pendingNewFiles[0].file, true, false);
+    }
+  });
+
+  // Inline 1-click Gemini API key activation inside modal
+  document.getElementById('inlineSaveGeminiKeyBtn')?.addEventListener('click', async () => {
+    const keyInput = document.getElementById('inlineGeminiKeyInput');
+    const btn = document.getElementById('inlineSaveGeminiKeyBtn');
+    const apiKey = keyInput?.value.trim() || '';
+    if (!apiKey) {
+      showToast('Please paste your Gemini API key (starts with AIzaSy...).', 'error');
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = 'Verifying...';
+    try {
+      const res = await storage.saveGlobalAiConfig({ apiKey, precisionMode: 'high' });
+      keyInput.value = '';
+      syncInlineAiSetupVisibility();
+      showToast(`Gemini 3 AI Vision activated globally (${res.verifiedModel})!`, 'success');
+      if (state.pendingNewFiles.length > 0) {
+        runAutoDetectOnFile(state.pendingNewFiles[0].file, true, false);
+      } else {
+        setScanBanner('hidden');
+      }
+    } catch (err) {
+      showToast(err.message || 'Invalid Gemini API key.', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Activate & Scan';
     }
   });
 

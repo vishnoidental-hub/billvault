@@ -4,6 +4,7 @@ const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const INDEX_FILENAME = 'bills-index.json';
+const AI_CONFIG_FILENAME = 'billvault-ai-config.json';
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -388,4 +389,111 @@ export async function rebuildIndexFromDrive(token, rootFolderName = 'Bills') {
   const rebuilt = Array.from(map.values()).sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   await saveBillsIndex(token, rebuilt, rootFolderName);
   return rebuilt;
+}
+
+export function getEnvGeminiKey() {
+  return (
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    process.env.GOOGLE_AI_API_KEY ||
+    process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
+    process.env.GEMINI_KEY ||
+    ''
+  ).trim();
+}
+
+export async function loadServerAiConfig(token, rootFolderName = 'Bills') {
+  const rootId = await ensureFolder(token, rootFolderName, 'root');
+  const q = `name='${AI_CONFIG_FILENAME}' and '${escapeQuery(rootId)}' in parents and trashed=false`;
+  const searchRes = await driveFetch(
+    token,
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`
+  );
+  if (!searchRes.ok) return null;
+  const data = await searchRes.json();
+  if (!data.files || data.files.length === 0) return null;
+
+  const fileId = data.files[0].id;
+  const dlRes = await driveFetch(token, `${DRIVE_API}/files/${fileId}?alt=media`);
+  if (!dlRes.ok) return null;
+  const parsed = await dlRes.json();
+  return { ...parsed, _fileId: fileId };
+}
+
+export async function saveServerAiConfig(token, configObj, rootFolderName = 'Bills') {
+  const rootId = await ensureFolder(token, rootFolderName, 'root');
+  const existing = await loadServerAiConfig(token, rootFolderName);
+  const payload = JSON.stringify(
+    {
+      geminiApiKey: configObj.geminiApiKey || '',
+      verifiedModel: configObj.verifiedModel || 'gemini-3.8-flash',
+      precisionMode: configObj.precisionMode || 'high',
+      updatedAt: configObj.updatedAt || new Date().toISOString()
+    },
+    null,
+    2
+  );
+
+  if (existing?._fileId) {
+    const res = await driveFetch(
+      token,
+      `${DRIVE_UPLOAD_API}/files/${existing._fileId}?uploadType=media&fields=id`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload
+      }
+    );
+    if (res.ok) return existing._fileId;
+  }
+
+  const boundary = 'billvault_aiconf_' + Date.now().toString(36);
+  const metadata = {
+    name: AI_CONFIG_FILENAME,
+    mimeType: 'application/json',
+    parents: [rootId],
+    appProperties: { billVaultAiConfig: 'true' }
+  };
+  const multipartBody =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${payload}\r\n` +
+    `--${boundary}--`;
+
+  const res = await driveFetch(
+    token,
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body: multipartBody
+    }
+  );
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Failed to save AI configuration to Google Drive: ${txt}`);
+  }
+  const created = await res.json();
+  return created.id;
+}
+
+export async function resolveGeminiConfig(getTokenFn = null, rootFolderName = 'Bills') {
+  const envKey = getEnvGeminiKey();
+  let driveConf = null;
+  if (getTokenFn) {
+    try {
+      const token = await getTokenFn();
+      driveConf = await loadServerAiConfig(token, rootFolderName);
+    } catch {
+      // ignore
+    }
+  }
+  return {
+    apiKey: driveConf?.geminiApiKey || envKey || '',
+    verifiedModel: driveConf?.verifiedModel || null,
+    precisionMode: driveConf?.precisionMode || 'high'
+  };
 }

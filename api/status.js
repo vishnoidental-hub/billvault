@@ -1,5 +1,5 @@
 // GET /api/status — Check global Google Drive & AI Vision configuration status
-import { getEnvConfig } from './_drive.js';
+import { getEnvConfig, getAccessToken, resolveGeminiConfig } from './_drive.js';
 
 export async function GET(request) {
   try {
@@ -7,7 +7,22 @@ export async function GET(request) {
     const url = new URL(request.url);
     const pinProvided = (request.headers.get('x-billvault-pin') || '').trim();
     const pinValid = !cfg.appPin || pinProvided === cfg.appPin;
-    const aiVisionConfigured = Boolean((process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim());
+
+    let aiVisionConfigured = false;
+    let aiModel = null;
+    let aiPrecisionMode = 'high';
+
+    try {
+      const resolved = await resolveGeminiConfig(
+        cfg.isConfigured && pinValid ? () => getAccessToken() : null,
+        cfg.rootFolderName
+      );
+      aiVisionConfigured = Boolean(resolved.apiKey);
+      aiModel = resolved.verifiedModel || null;
+      aiPrecisionMode = resolved.precisionMode || 'high';
+    } catch {
+      // ignore
+    }
 
     return Response.json({
       configured: cfg.isConfigured,
@@ -17,6 +32,8 @@ export async function GET(request) {
       pinRequired: Boolean(cfg.appPin),
       pinValid,
       aiVisionConfigured,
+      aiModel,
+      aiPrecisionMode,
       origin: url.origin
     });
   } catch (err) {

@@ -60,6 +60,8 @@ export class StorageManager {
     this.rootFolderId = null;
     this.account = null;
     this.aiVisionConfigured = false;
+    this.aiModel = null;
+    this.aiPrecisionMode = 'high';
     this.lastError = null;
     this._purgeLegacyLocalVault();
   }
@@ -115,6 +117,8 @@ export class StorageManager {
     this.pinRequired = Boolean(status.pinRequired);
     this.pinUnlocked = !status.pinRequired || Boolean(status.pinValid);
     this.aiVisionConfigured = Boolean(status.aiVisionConfigured);
+    this.aiModel = status.aiModel || null;
+    this.aiPrecisionMode = status.aiPrecisionMode || 'high';
 
     if (!this.configured || !this.pinUnlocked) {
       this.bills = [];
@@ -283,5 +287,19 @@ export class StorageManager {
     if (!res.ok) throw new Error(data.error || 'Failed to rebuild Drive index.');
     this.bills = Array.isArray(data.bills) ? data.bills : [];
     return this.bills.length;
+  }
+
+  async saveGlobalAiConfig({ apiKey = '', precisionMode = 'high' }) {
+    const res = await fetch('/api/ai-config', {
+      method: 'POST',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ apiKey, precisionMode })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to verify Gemini API key.');
+    this.aiVisionConfigured = true;
+    this.aiModel = data.verifiedModel || 'gemini-3.8-flash';
+    this.aiPrecisionMode = data.precisionMode || precisionMode;
+    return data;
   }
 }

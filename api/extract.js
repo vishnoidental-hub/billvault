@@ -1,8 +1,13 @@
-// POST /api/extract — Extracts structured bill details (vendor, date, amount, currency, category, notes)
-// Uses Gemini 2.5 Flash Vision when GEMINI_API_KEY is configured in Vercel Environment Variables.
-import { verifyPin } from './_drive.js';
+// POST /api/extract — High-Precision AI Vision Bill & Invoice Extractor
+// Uses Gemini 3.8 Flash / Gemini 3.1 Pro with accounting chain-of-verification schema.
+import {
+  getEnvConfig,
+  verifyPin,
+  getAccessToken,
+  resolveGeminiConfig
+} from './_drive.js';
 
-const GEMINI_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent';
+const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
 const ALLOWED_CATEGORIES = [
   'groceries',
@@ -19,20 +24,85 @@ const ALLOWED_CATEGORIES = [
 
 const ALLOWED_CURRENCIES = ['INR', 'USD', 'EUR', 'GBP', 'CAD', 'AUD', 'AED'];
 
+function getCandidateModels(precisionMode, verifiedModel) {
+  const proFirst = [
+    'gemini-3.1-pro-preview',
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3-flash-preview'
+  ];
+  const flashFirst = [
+    'gemini-3.8-flash',
+    'gemini-3.1-pro-preview',
+    'gemini-3.6-flash',
+    'gemini-3-flash-preview'
+  ];
+  const base = precisionMode === 'pro' ? proFirst : flashFirst;
+  if (verifiedModel && !base.includes(verifiedModel)) {
+    return [verifiedModel, ...base];
+  }
+  if (verifiedModel && precisionMode !== 'pro') {
+    return [verifiedModel, ...base.filter(m => m !== verifiedModel)];
+  }
+  return base;
+}
+
+async function discoverFallbackModel(apiKey) {
+  try {
+    const res = await fetch(`${GEMINI_BASE}/models`, {
+      headers: { 'x-goog-api-key': apiKey }
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const models = (data.models || [])
+      .filter(m => (m.supportedGenerationMethods || []).includes('generateContent'))
+      .map(m => String(m.name || '').replace(/^models\//, ''))
+      .filter(name => name.startsWith('gemini-') && !name.includes('tts') && !name.includes('embedding') && !name.includes('image'));
+    // Prefer newest version numbers first
+    models.sort((a, b) => b.localeCompare(a));
+    return models[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function callGeminiModel(apiKey, modelId, payload) {
+  const res = await fetch(`${GEMINI_BASE}/models/${encodeURIComponent(modelId)}:generateContent`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'x-goog-api-key': apiKey
+    },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    const err = new Error(`Gemini (${modelId}) HTTP ${res.status}: ${errText}`);
+    err.status = res.status;
+    throw err;
+  }
+  return await res.json();
+}
+
 export async function POST(request) {
   try {
     const pin = verifyPin(request);
     if (!pin.ok) return pin.response;
 
-    const apiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_AI_API_KEY || '').trim();
-    if (!apiKey) {
+    const cfg = getEnvConfig();
+    const resolved = await resolveGeminiConfig(
+      cfg.isConfigured ? () => getAccessToken() : null,
+      cfg.rootFolderName
+    );
+
+    if (!resolved.apiKey) {
       return Response.json(
         {
           aiAvailable: false,
           code: 'NO_GEMINI_KEY',
-          error: 'GEMINI_API_KEY is not configured; falling back to built-in browser OCR.'
+          error: 'Gemini AI Vision is not activated yet. Paste your free Gemini API key once to activate accurate AI bill reading globally.'
         },
-        { status: 200 }
+        { status: 422 }
       );
     }
 
@@ -49,25 +119,47 @@ export async function POST(request) {
     const arrayBuf = await file.arrayBuffer();
     const base64Data = Buffer.from(arrayBuf).toString('base64');
 
-    const prompt = `You are an expert receipt and invoice data extractor. Analyze this bill image/PDF carefully and extract its details.
+    const prompt = `You are a meticulous senior Indian & international Chartered Accountant extracting exact data from a bill, tax invoice, pharmacy slip, dental/medical supplier bill, utility bill, or handwritten receipt.
 
-Rules:
-1. "vendor": Merchant, store, hospital, clinic, utility board, or company name on the bill. Keep it clean and concise (e.g. "Apollo Pharmacy", "FreshMart", "UPPCL Electricity"). If unclear, use "Bill Receipt".
-2. "date": Bill/invoice date formatted strictly as YYYY-MM-DD. Note that in India dates are commonly DD/MM/YYYY or DD-MM-YY (e.g. 22/12/2026 -> 2026-12-22). If no date is visible on the bill, return "${todayISO}".
-3. "amount": Final total payable / grand total / paid amount as a number (e.g. 1450.50). Do NOT sum subtotals with total; pick the final total. If unreadable, return 0.
-4. "currency": 3-letter ISO code from [${ALLOWED_CURRENCIES.join(', ')}]. Recognize ₹, Rs, Rs., INR as "INR". Default to "${defaultCurrency}" if no currency symbol is shown.
-5. "category": Pick the single best match from [${ALLOWED_CATEGORIES.join(', ')}]:
-   - medical: hospitals, dental, clinics, pharmacies, labs, medicines, medical supplies
-   - groceries: supermarkets, kirana, vegetables, dairy, daily provisions
-   - utilities: electricity, water, gas cylinder, piped gas, municipal
-   - dining: restaurants, cafes, bakeries, food delivery, snacks
-   - travel: petrol/diesel fuel pumps, flights, trains, cabs, tolls, parking
-   - housing: rent, maintenance, repairs, hardware, plumbing
-   - shopping: clothing, electronics, appliances, general retail, Amazon/Flipkart
-   - office: stationery, printing, dental/clinic equipment, B2B supplies, courier, professional services
-   - subscriptions: internet/broadband, mobile recharge, software, OTT
-   - other: anything else
-6. "notes": Brief summary (max 110 chars) including Invoice/Bill No (if visible) and 1-3 key items purchased.`;
+Examine every corner of the image/PDF carefully and verify each field before answering:
+
+1. VENDOR / SELLER vs BUYER (CRITICAL):
+   - Identify BOTH the SELLER/ISSUER (the business that printed/issued the bill — usually in the top letterhead, logo, seller GSTIN, or bottom "For <Business Name>" stamp) AND the BUYER/CUSTOMER ("Bill To", "Buyer", "Customer", "M/s", "Patient", "Dr.", e.g. "Vishnoi Hospital" or "Vishnoi Dental").
+   - "sellerVendorName" MUST be the SELLER/SUPPLIER/MERCHANT who issued the bill — NEVER put the buyer/customer/clinic receiving the bill!
+
+2. BILL DATE (CRITICAL — INDIAN DD/MM/YYYY CONVENTION):
+   - Locate the "Invoice Date", "Bill Date", or "Date" of purchase (DO NOT confuse with Mfg Date, Exp Date, Due Date, or Birth Date).
+   - Record the exact printed string in "rawDatePrinted".
+   - Convert it strictly to YYYY-MM-DD in "date":
+     * In India, numeric dates like 05/12/2026 or 5-12-26 ALWAYS mean DD/MM/YYYY (5th December 2026 -> 2026-12-05), NOT MM/DD/YYYY (unless day > 12 proves MM/DD/YYYY, e.g. 12/25/2026).
+     * Handle 2-digit years accurately (e.g. 22-12-26 -> 2026-12-22).
+     * Only if NO bill date is printed anywhere on the document, use "${todayISO}".
+
+3. FINAL TOTAL AMOUNT (CRITICAL — DO NOT PICK SUBTOTALS OR TAXES):
+   - Read all amount rows carefully: taxable subtotal, CGST/SGST/IGST/VAT, discount, shipping, round-off, and the FINAL payable total ("Grand Total", "Net Amount", "Net Payable", "Total Amount", "Bill Amount", "Total", or final handwritten total with "/-", e.g. "1,450/-").
+   - Handle Indian lakh/thousand comma grouping accurately (e.g. "1,25,400.00" = 125400).
+   - Do NOT pick Cash Tendered, Change Returned, HSN codes, quantities, phone numbers, pin codes, or single line items when a total exists.
+   - Put the exact final payable amount as a number in "finalTotalAmount".
+
+4. CURRENCY:
+   - Choose from [${ALLOWED_CURRENCIES.join(', ')}]. Recognize ₹, Rs, Rs., INR, "/-" as "INR". Default to "${defaultCurrency}" if no symbol is shown.
+
+5. CATEGORY:
+   - Pick the single best category from [${ALLOWED_CATEGORIES.join(', ')}]:
+     * medical: dental/medical suppliers, medicines, pharmacies, lab tests, surgical/clinic consumables, health
+     * office: clinic/office equipment, stationery, printing, courier, professional/B2B services
+     * utilities: electricity, water, LPG/gas, municipal
+     * groceries: supermarkets, kirana, milk/dairy, vegetables, tea/pantry staples
+     * dining: restaurants, cafes, sweets/bakery, food delivery, staff refreshments
+     * travel: petrol/diesel fuel pumps, cabs, trains, flights, tolls, vehicle servicing
+     * housing: rent, building maintenance, electrical/plumbing/hardware repairs
+     * subscriptions: broadband/internet, mobile bills, software, OTT
+     * shopping: electronics, appliances, clothing, general retail
+     * other: anything else
+
+6. INVOICE NUMBER & ITEMS SUMMARY:
+   - Extract "invoiceNumber" if visible (e.g. "INV-2048"), otherwise "".
+   - Summarize 1-4 main items/services in "itemsSummary" concisely (max 90 chars).`;
 
     const payload = {
       contents: [
@@ -84,46 +176,79 @@ Rules:
         }
       ],
       generationConfig: {
-        temperature: 0.1,
+        temperature: 0.0,
         responseMimeType: 'application/json',
         responseSchema: {
           type: 'OBJECT',
           properties: {
-            vendor: { type: 'STRING' },
+            verificationSteps: { type: 'STRING' },
+            sellerVendorName: { type: 'STRING' },
+            buyerCustomerName: { type: 'STRING' },
+            rawDatePrinted: { type: 'STRING' },
             date: { type: 'STRING' },
-            amount: { type: 'NUMBER' },
+            subtotalAmount: { type: 'NUMBER' },
+            taxAmount: { type: 'NUMBER' },
+            finalTotalAmount: { type: 'NUMBER' },
             currency: { type: 'STRING' },
             category: { type: 'STRING' },
-            notes: { type: 'STRING' }
+            invoiceNumber: { type: 'STRING' },
+            itemsSummary: { type: 'STRING' }
           },
-          required: ['vendor', 'date', 'amount', 'currency', 'category', 'notes']
+          required: [
+            'verificationSteps',
+            'sellerVendorName',
+            'rawDatePrinted',
+            'date',
+            'finalTotalAmount',
+            'currency',
+            'category',
+            'invoiceNumber',
+            'itemsSummary'
+          ]
         }
       }
     };
 
-    const geminiRes = await fetch(GEMINI_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': apiKey
-      },
-      body: JSON.stringify(payload)
-    });
+    const candidates = getCandidateModels(resolved.precisionMode, resolved.verifiedModel);
+    let geminiData = null;
+    let usedModel = null;
+    let lastErr = null;
 
-    if (!geminiRes.ok) {
-      const errTxt = await geminiRes.text();
-      console.error('Gemini API error:', geminiRes.status, errTxt);
+    for (const modelId of candidates) {
+      try {
+        geminiData = await callGeminiModel(resolved.apiKey, modelId, payload);
+        usedModel = modelId;
+        break;
+      } catch (err) {
+        lastErr = err;
+        console.error(`Model ${modelId} failed:`, err.message);
+        // Stop immediately on invalid API key (400 API_KEY_INVALID / 403)
+        if (err.status === 403 || (err.status === 400 && /API_KEY_INVALID|API key not valid/i.test(err.message))) {
+          break;
+        }
+      }
+    }
+
+    // Dynamic model discovery fallback if all candidate slugs rotated
+    if (!geminiData && lastErr && lastErr.status === 404) {
+      const discovered = await discoverFallbackModel(resolved.apiKey);
+      if (discovered && !candidates.includes(discovered)) {
+        geminiData = await callGeminiModel(resolved.apiKey, discovered, payload);
+        usedModel = discovered;
+      }
+    }
+
+    if (!geminiData) {
       return Response.json(
         {
           aiAvailable: false,
           code: 'GEMINI_ERROR',
-          error: 'AI Vision request failed; falling back to browser OCR.'
+          error: lastErr?.message || 'Gemini AI Vision request failed.'
         },
-        { status: 200 }
+        { status: 502 }
       );
     }
 
-    const geminiData = await geminiRes.json();
     const rawText = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     const parsed = JSON.parse(rawText);
 
@@ -133,16 +258,25 @@ Rules:
       ? parsed.currency.toUpperCase()
       : defaultCurrency;
 
+    const noteParts = [];
+    if (parsed.invoiceNumber && String(parsed.invoiceNumber).trim()) {
+      noteParts.push(`Bill #${String(parsed.invoiceNumber).trim()}`);
+    }
+    if (parsed.itemsSummary && String(parsed.itemsSummary).trim()) {
+      noteParts.push(String(parsed.itemsSummary).trim());
+    }
+
     return Response.json({
       aiAvailable: true,
-      engine: 'gemini-2.5-flash',
+      engine: usedModel,
       extracted: {
-        vendor: String(parsed.vendor || '').trim() || 'Bill Receipt',
+        vendor: String(parsed.sellerVendorName || '').trim() || 'Bill Receipt',
         date: safeDate,
-        amount: Math.max(0, Number(parsed.amount) || 0),
+        rawDatePrinted: String(parsed.rawDatePrinted || '').trim(),
+        amount: Math.max(0, Number(parsed.finalTotalAmount) || 0),
         currency: safeCur,
         category: safeCat,
-        notes: String(parsed.notes || '').trim()
+        notes: noteParts.join(' · ')
       }
     });
   } catch (err) {
@@ -153,7 +287,7 @@ Rules:
         code: 'EXTRACT_EXCEPTION',
         error: err.message || 'Extraction error'
       },
-      { status: 200 }
+      { status: 500 }
     );
   }
 }
