@@ -1,5 +1,5 @@
 // BillVault Service Worker — Offline App Shell + Aggressive Background Web Push Notifications
-const CACHE_NAME = 'billvault-shell-v8';
+const CACHE_NAME = 'billvault-shell-v9';
 const APP_SHELL = [
   './',
   './index.html',

@@ -92,11 +92,37 @@ export function formatMoney(amount, currencyCode = 'INR') {
 }
 
 /**
- * Computes the date-wise Google Drive folder path segments:
- * Bills / 2026 / 12-December / 2026-12-22
+ * Normalizes a Billed Firm (buyer/entity) name and snaps case-insensitively to existing firms
  */
-export function getDateFolderSegments(dateStr, rootFolderName = 'Bills') {
+export function normalizeFirmName(raw, existingFirms = []) {
+  let s = String(raw ?? '')
+    .replace(/^(?:m\/s\.?|messrs\.?|billed\s*to\s*:?|bill\s*to\s*:?|buyer\s*:?|customer\s*:?|consignee\s*:?)\s+/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[,.\-:\s]+|[,.\-:\s]+$/g, '')
+    .trim();
+
+  if (!s || /^(?:none|n\/a|na|null|unknown|cash|walk[\s-]*in|self|-)$/i.test(s)) {
+    return 'General';
+  }
+  s = s.slice(0, 64).trim();
+
+  const lower = s.toLowerCase();
+  for (const ef of existingFirms) {
+    if (ef && String(ef).trim().toLowerCase() === lower) {
+      return String(ef).trim();
+    }
+  }
+  return s;
+}
+
+/**
+ * Computes the Firm + Date-wise Google Drive folder path segments:
+ * Bills / <Firm Name> / 2026 / 12-December / 2026-12-23
+ */
+export function getDateFolderSegments(dateStr, rootFolderName = 'Bills', firmName = 'General') {
   const safeRoot = (rootFolderName || 'Bills').trim() || 'Bills';
+  const safeFirm = normalizeFirmName(firmName);
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
   let year, monthIdx, day, fullDate;
   if (match) {
@@ -116,13 +142,14 @@ export function getDateFolderSegments(dateStr, rootFolderName = 'Bills') {
   const monthFolder = `${mm}-${MONTH_NAMES[monthIdx]}`;
   return {
     root: safeRoot,
+    firm: safeFirm,
     year,
     month: monthFolder,
     monthNum: mm,
     monthName: MONTH_NAMES[monthIdx],
     date: fullDate,
-    segments: [safeRoot, year, monthFolder, fullDate],
-    pathString: `${safeRoot}/${year}/${monthFolder}/${fullDate}`
+    segments: [safeRoot, safeFirm, year, monthFolder, fullDate],
+    pathString: `${safeRoot}/${safeFirm}/${year}/${monthFolder}/${fullDate}`
   };
 }
 

@@ -153,6 +153,7 @@ export class StorageManager {
       form.append('file', file);
       form.append('originalName', rawFile.name || file.name || 'receipt.jpg');
       form.append('billId', billMeta.id);
+      form.append('firm', billMeta.firm || 'General');
       form.append('date', billMeta.date);
       form.append('dueDate', billMeta.dueDate || '');
       form.append('enteredDate', billMeta.enteredDate || '');

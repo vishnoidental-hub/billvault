@@ -51,8 +51,31 @@ export function verifyPin(request) {
   };
 }
 
-export function getDateFolderSegments(dateStr, rootFolderName = 'Bills') {
+export function normalizeFirmName(raw, existingFirms = []) {
+  let s = String(raw ?? '')
+    .replace(/^(?:m\/s\.?|messrs\.?|billed\s*to\s*:?|bill\s*to\s*:?|buyer\s*:?|customer\s*:?|consignee\s*:?)\s+/i, '')
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[,.\-:\s]+|[,.\-:\s]+$/g, '')
+    .trim();
+
+  if (!s || /^(?:none|n\/a|na|null|unknown|cash|walk[\s-]*in|self|-)$/i.test(s)) {
+    return 'General';
+  }
+  s = s.slice(0, 64).trim();
+
+  const lower = s.toLowerCase();
+  for (const ef of existingFirms) {
+    if (ef && String(ef).trim().toLowerCase() === lower) {
+      return String(ef).trim();
+    }
+  }
+  return s;
+}
+
+export function getDateFolderSegments(dateStr, rootFolderName = 'Bills', firmName = 'General') {
   const safeRoot = (rootFolderName || 'Bills').trim() || 'Bills';
+  const safeFirm = normalizeFirmName(firmName);
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr || '');
   let year, monthIdx, day, fullDate;
   if (match) {
@@ -72,10 +95,11 @@ export function getDateFolderSegments(dateStr, rootFolderName = 'Bills') {
   const monthFolder = `${mm}-${MONTH_NAMES[monthIdx]}`;
   return {
     root: safeRoot,
+    firm: safeFirm,
     year,
     month: monthFolder,
     date: fullDate,
-    pathString: `${safeRoot}/${year}/${monthFolder}/${fullDate}`
+    pathString: `${safeRoot}/${safeFirm}/${year}/${monthFolder}/${fullDate}`
   };
 }
 
@@ -191,17 +215,20 @@ export async function ensureFolder(token, name, parentId = 'root', localCache = 
   return created.id;
 }
 
-export async function ensureDateFolderHierarchy(token, dateStr, rootFolderName = 'Bills', localCache = new Map()) {
-  const seg = getDateFolderSegments(dateStr, rootFolderName);
+export async function ensureDateFolderHierarchy(token, dateStr, rootFolderName = 'Bills', firmName = 'General', localCache = new Map()) {
+  const seg = getDateFolderSegments(dateStr, rootFolderName, firmName);
   const rootId = await ensureFolder(token, seg.root, 'root', localCache);
-  const yearId = await ensureFolder(token, seg.year, rootId, localCache);
+  const firmId = await ensureFolder(token, seg.firm, rootId, localCache);
+  const yearId = await ensureFolder(token, seg.year, firmId, localCache);
   const monthId = await ensureFolder(token, seg.month, yearId, localCache);
   const dateId = await ensureFolder(token, seg.date, monthId, localCache);
   return {
     rootId,
+    firmId,
     yearId,
     monthId,
     dateId,
+    firm: seg.firm,
     pathString: seg.pathString
   };
 }
@@ -230,14 +257,19 @@ export async function loadBillsIndex(token, rootFolderName = 'Bills') {
   }
   const parsed = await dlRes.json();
   const bills = (Array.isArray(parsed?.bills) ? parsed.bills : [])
-    .map(b => ({
-      ...b,
-      dueDate: b.dueDate || '',
-      paid: Boolean(b.paid),
-      paidAt: b.paidAt || null,
-      enteredDate: b.enteredDate || (b.createdAt ? String(b.createdAt).slice(0, 10) : b.date),
-      folderPath: b.folderPath || getDateFolderSegments(b.date, rootFolderName).pathString
-    }))
+    .map(b => {
+      const safeFirm = normalizeFirmName(b.firm);
+      return {
+        ...b,
+        firm: safeFirm,
+        firmId: b.firmId || null,
+        dueDate: b.dueDate || '',
+        paid: Boolean(b.paid),
+        paidAt: b.paidAt || null,
+        enteredDate: b.enteredDate || (b.createdAt ? String(b.createdAt).slice(0, 10) : b.date),
+        folderPath: b.folderPath || getDateFolderSegments(b.date, rootFolderName, safeFirm).pathString
+      };
+    })
     .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
 
   return { bills, rootFolderId: rootId, indexFileId };
@@ -308,10 +340,10 @@ export async function saveBillsIndex(token, bills, rootFolderName = 'Bills', exi
   return created.id;
 }
 
-export async function moveFileToDateFolder(token, fileId, oldParentId, newDate, rootFolderName = 'Bills') {
-  const hierarchy = await ensureDateFolderHierarchy(token, newDate, rootFolderName);
+export async function moveFileToDateFolder(token, fileId, oldParentId, newDate, rootFolderName = 'Bills', firmName = 'General') {
+  const hierarchy = await ensureDateFolderHierarchy(token, newDate, rootFolderName, firmName);
   if (oldParentId && oldParentId === hierarchy.dateId) {
-    return { folderId: hierarchy.dateId, folderPath: hierarchy.pathString };
+    return { firmId: hierarchy.firmId, folderId: hierarchy.dateId, folderPath: hierarchy.pathString };
   }
   const params = new URLSearchParams({
     addParents: hierarchy.dateId,
@@ -328,7 +360,7 @@ export async function moveFileToDateFolder(token, fileId, oldParentId, newDate, 
     const txt = await res.text();
     throw new Error(`Failed to move Drive file: ${txt}`);
   }
-  return { folderId: hierarchy.dateId, folderPath: hierarchy.pathString };
+  return { firmId: hierarchy.firmId, folderId: hierarchy.dateId, folderPath: hierarchy.pathString };
 }
 
 export async function trashFile(token, fileId) {
@@ -358,12 +390,14 @@ export async function rebuildIndexFromDrive(token, rootFolderName = 'Bills') {
     const p = f.appProperties || {};
     const billId = p.billId || f.id;
     const date = p.billDate || (f.createdTime || '').slice(0, 10);
+    const firm = normalizeFirmName(p.billFirm);
     const dueDate = p.dueDate || '';
     const enteredDate = p.enteredDate || (f.createdTime || '').slice(0, 10) || date;
-    const seg = getDateFolderSegments(date, rootFolderName);
+    const seg = getDateFolderSegments(date, rootFolderName, firm);
     if (!map.has(billId)) {
       map.set(billId, {
         id: billId,
+        firm,
         date,
         dueDate,
         enteredDate,

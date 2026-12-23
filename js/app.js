@@ -8,6 +8,7 @@ import {
   getCategoryMeta,
   formatMoney,
   getDateFolderSegments,
+  normalizeFirmName,
   getTodayISO,
   formatReadableDate,
   formatFileSize
@@ -23,14 +24,21 @@ const state = {
   loading: true,
   scanning: false,
   selectedChartYear: String(new Date().getFullYear()),
-  folderDateMode: 'bill', // 'bill' | 'entered'
+  folderDateMode: 'bill', // 'bill' | 'due' | 'entered'
   folderSelection: { year: null, month: null, date: null },
   expandedYears: new Set([String(new Date().getFullYear())]),
   expandedMonths: new Set(),
+  // Firm Explorer state (Firm -> Year -> Month -> Date)
+  firmDateMode: 'bill', // 'bill' | 'due' | 'entered'
+  firmSelection: { firm: null, year: null, month: null, date: null },
+  expandedFirms: new Set(),
+  expandedFirmYears: new Set(),
+  expandedFirmMonths: new Set(),
   filters: {
     query: '',
+    firm: 'all',
     category: 'all',
-    dateBasis: 'bill', // 'bill' | 'entered'
+    dateBasis: 'bill', // 'bill' | 'due' | 'overdue' | 'entered'
     month: 'all',
     exactDate: '',
     sort: 'date-desc'
@@ -112,6 +120,25 @@ function getAvailableYears(bills) {
 
 function getBillEnteredDate(bill) {
   return bill.enteredDate || (bill.createdAt ? String(bill.createdAt).slice(0, 10) : bill.date);
+}
+
+function getBillFirm(bill) {
+  return normalizeFirmName(bill?.firm);
+}
+
+function getKnownFirms(bills = storage.bills) {
+  const map = new Map();
+  for (const b of bills) {
+    const f = getBillFirm(b);
+    map.set(f, (map.get(f) || 0) + 1);
+  }
+  return Array.from(map.entries())
+    .sort((a, b) => {
+      if (a[0] === 'General' && b[0] !== 'General') return 1;
+      if (b[0] === 'General' && a[0] !== 'General') return -1;
+      return b[1] - a[1] || a[0].localeCompare(b[0]);
+    })
+    .map(([name]) => name);
 }
 
 function getDueStatusInfo(dueDateStr, isPaid = false) {
@@ -297,6 +324,7 @@ function renderGlobalAlertCenter() {
               <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0;">
                 <span class="urgent-tag red">${escapeHtml(info.sub)}</span>
                 <strong style="font-size:14px;">${escapeHtml(bill.vendor)}</strong>
+                <span class="firm-badge">🏢 ${escapeHtml(getBillFirm(bill))}</span>
                 <span style="font-size:12px;color:var(--text-muted);">Due: ${escapeHtml(info.formatted)}</span>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -329,6 +357,7 @@ function renderGlobalAlertCenter() {
               <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0;">
                 <span class="urgent-tag amber">${escapeHtml(info.sub)}</span>
                 <strong style="font-size:13.5px;">${escapeHtml(bill.vendor)}</strong>
+                <span class="firm-badge">🏢 ${escapeHtml(getBillFirm(bill))}</span>
                 <span style="font-size:12px;color:var(--text-muted);">Due: ${escapeHtml(info.formatted)}</span>
               </div>
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -680,10 +709,13 @@ function bindGlobalSetupCard(container) {
 function updateChrome() {
   const bills = storage.bills;
   const uniqueDates = new Set(bills.map(b => b.date).filter(Boolean));
+  const uniqueFirms = getKnownFirms(bills);
   const navBillCount = document.getElementById('navBillCount');
   const navDateCount = document.getElementById('navDateCount');
+  const navFirmCount = document.getElementById('navFirmCount');
   if (navBillCount) navBillCount.textContent = bills.length;
   if (navDateCount) navDateCount.textContent = uniqueDates.size;
+  if (navFirmCount) navFirmCount.textContent = uniqueFirms.length;
 
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('data-view') === state.view);
@@ -692,6 +724,7 @@ function updateChrome() {
   const titles = {
     overview: 'Overview',
     folders: 'Date-Wise Folders',
+    firms: 'Firm Folders (Billed Entity)',
     bills: 'All Bills',
     settings: 'Drive & Settings'
   };
@@ -767,6 +800,7 @@ function renderBillRowHtml(bill) {
       <div class="bill-main">
         <div class="bill-title-row">
           <span class="bill-vendor">${escapeHtml(bill.vendor)}</span>
+          <span class="firm-badge" title="Billed Firm (Buyer Entity)">🏢 ${escapeHtml(getBillFirm(bill))}</span>
         </div>
         <div class="bill-meta">
           <span title="Bill Date (printed on bill)">🧾 Bill: <strong>${escapeHtml(formatReadableDate(bill.date))}</strong></span>
@@ -1201,6 +1235,418 @@ function renderDateFolders(container) {
   bindBillRowClicks(container);
 }
 
+// ---------- VIEW 2B: Firm Folders Explorer (Firm -> Year -> Month -> Date) ----------
+function buildFirmTree(bills, rootFolderName, dateMode = 'bill') {
+  const firmTree = new Map();
+  for (const b of bills) {
+    const firm = getBillFirm(b);
+    const targetDate = dateMode === 'entered'
+      ? getBillEnteredDate(b)
+      : (dateMode === 'due' ? (b.dueDate || '') : b.date);
+    if (!targetDate) continue;
+
+    if (!firmTree.has(firm)) {
+      firmTree.set(firm, {
+        firm,
+        firmId: b.firmId || null,
+        total: 0,
+        count: 0,
+        unpaidDueCount: 0,
+        years: new Map()
+      });
+    }
+    const fNode = firmTree.get(firm);
+    fNode.total += Number(b.amount) || 0;
+    fNode.count += 1;
+    if (!fNode.firmId && b.firmId) fNode.firmId = b.firmId;
+    if (b.dueDate && !b.paid) fNode.unpaidDueCount += 1;
+
+    const seg = getDateFolderSegments(targetDate, rootFolderName, firm);
+    if (!fNode.years.has(seg.year)) {
+      fNode.years.set(seg.year, { year: seg.year, total: 0, count: 0, months: new Map() });
+    }
+    const yNode = fNode.years.get(seg.year);
+    yNode.total += Number(b.amount) || 0;
+    yNode.count += 1;
+
+    if (!yNode.months.has(seg.month)) {
+      yNode.months.set(seg.month, {
+        monthFolder: seg.month,
+        monthNum: seg.monthNum,
+        monthName: seg.monthName,
+        total: 0,
+        count: 0,
+        dates: new Map()
+      });
+    }
+    const mNode = yNode.months.get(seg.month);
+    mNode.total += Number(b.amount) || 0;
+    mNode.count += 1;
+
+    if (!mNode.dates.has(seg.date)) {
+      mNode.dates.set(seg.date, {
+        date: seg.date,
+        total: 0,
+        count: 0,
+        folderId: dateMode === 'bill' ? (b.folderId || null) : null,
+        bills: []
+      });
+    }
+    const dNode = mNode.dates.get(seg.date);
+    dNode.total += Number(b.amount) || 0;
+    dNode.count += 1;
+    if (dateMode === 'bill' && !dNode.folderId && b.folderId) dNode.folderId = b.folderId;
+    dNode.bills.push(b);
+  }
+  return firmTree;
+}
+
+function renderFirmsExplorer(container) {
+  if (checkGate(container)) return;
+
+  const bills = storage.bills;
+  const rootName = storage.rootFolderName || 'Bills';
+  const currency = state.settings.currency || 'INR';
+  const dateMode = state.firmDateMode || 'bill';
+  const getTargetDate = (b) => {
+    if (dateMode === 'entered') return getBillEnteredDate(b);
+    if (dateMode === 'due') return b.dueDate || '';
+    return b.date;
+  };
+
+  const firmTree = buildFirmTree(bills, rootName, dateMode);
+  const sortedFirms = Array.from(firmTree.values()).sort((a, b) => {
+    if (a.firm === 'General' && b.firm !== 'General') return 1;
+    if (b.firm === 'General' && a.firm !== 'General') return -1;
+    return b.count - a.count || a.firm.localeCompare(b.firm);
+  });
+
+  // Auto-expand first firm if none expanded yet
+  if (state.expandedFirms.size === 0 && sortedFirms.length > 0) {
+    const firstFirm = sortedFirms[0].firm;
+    state.expandedFirms.add(firstFirm);
+    const curYr = String(new Date().getFullYear());
+    state.expandedFirmYears.add(`${firstFirm}|${curYr}`);
+  }
+
+  const sel = state.firmSelection;
+
+  // Filter bills according to Firm -> Year -> Month -> Date selection
+  let filtered = dateMode === 'due' ? bills.filter(b => Boolean(b.dueDate)) : bills;
+  let activeDriveFolderId = dateMode === 'bill' ? storage.rootFolderId : null;
+
+  if (sel.firm) {
+    filtered = filtered.filter(b => getBillFirm(b) === sel.firm);
+    const fNode = firmTree.get(sel.firm);
+    if (dateMode === 'bill' && fNode?.firmId) activeDriveFolderId = fNode.firmId;
+  }
+  if (sel.year) {
+    filtered = filtered.filter(b => getDateFolderSegments(getTargetDate(b), rootName, getBillFirm(b)).year === sel.year);
+  }
+  if (sel.month) {
+    filtered = filtered.filter(b => getDateFolderSegments(getTargetDate(b), rootName, getBillFirm(b)).month === sel.month);
+  }
+  if (sel.date) {
+    filtered = filtered.filter(b => getTargetDate(b) === sel.date);
+    if (dateMode === 'bill') {
+      const matchBill = filtered.find(b => b.folderId);
+      if (matchBill) activeDriveFolderId = matchBill.folderId;
+    }
+  }
+
+  const filteredTotal = filtered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
+
+  // Top Firm Summary Cards
+  const firmCardsHtml = sortedFirms.length > 0 ? `
+    <div class="firm-cards-grid">
+      ${sortedFirms.map(fNode => `
+        <button class="firm-summary-card ${sel.firm === fNode.firm ? 'active' : ''}" data-card-firm="${escapeHtml(fNode.firm)}" type="button">
+          <div class="firm-summary-name">
+            <span>🏢</span>
+            <span>${escapeHtml(fNode.firm)}</span>
+          </div>
+          <div class="firm-summary-amount tabular">${escapeHtml(formatMoney(fNode.total, currency))}</div>
+          <div class="firm-summary-meta">
+            ${fNode.count} bill${fNode.count === 1 ? '' : 's'}${fNode.unpaidDueCount > 0 ? ` · <span style="color:var(--danger);font-weight:700;">${fNode.unpaidDueCount} due</span>` : ''}
+          </div>
+        </button>
+      `).join('')}
+    </div>
+  ` : '';
+
+  // Left Tree Panel: All Firms -> Firm -> Year -> Month -> Date
+  const rootCount = dateMode === 'due' ? bills.filter(b => Boolean(b.dueDate)).length : bills.length;
+  let treeHtml = `
+    <button class="tree-node-btn ${!sel.firm ? 'active' : ''}" data-firm-root="1" type="button">
+      <span>🗂️</span>
+      <span>All Firms</span>
+      <span class="tree-node-count">${rootCount}</span>
+    </button>
+  `;
+
+  for (const fNode of sortedFirms) {
+    const fExpanded = state.expandedFirms.has(fNode.firm);
+    const fActive = sel.firm === fNode.firm && !sel.year;
+    treeHtml += `
+      <div class="tree-children" style="margin-left:6px;">
+        <button class="tree-node-btn ${fActive ? 'active' : ''}" data-select-firm="${escapeHtml(fNode.firm)}" type="button">
+          <span>${fExpanded ? '▾' : '▸'}</span>
+          <span>🏢 ${escapeHtml(fNode.firm)}</span>
+          <span class="tree-node-count">${fNode.count}</span>
+        </button>
+    `;
+
+    if (fExpanded) {
+      const sortedYears = Array.from(fNode.years.values()).sort((a, b) => b.year.localeCompare(a.year));
+      treeHtml += `<div class="tree-children">`;
+      for (const yNode of sortedYears) {
+        const yKey = `${fNode.firm}|${yNode.year}`;
+        const yExpanded = state.expandedFirmYears.has(yKey);
+        const yActive = sel.firm === fNode.firm && sel.year === yNode.year && !sel.month;
+        treeHtml += `
+          <button class="tree-node-btn ${yActive ? 'active' : ''}" data-select-firm-year="${escapeHtml(fNode.firm)}||${escapeHtml(yNode.year)}" type="button">
+            <span>${yExpanded ? '▾' : '▸'}</span>
+            <span>📁 ${escapeHtml(yNode.year)}</span>
+            <span class="tree-node-count">${yNode.count}</span>
+          </button>
+        `;
+
+        if (yExpanded) {
+          const sortedMonths = Array.from(yNode.months.values()).sort((a, b) => b.monthNum.localeCompare(a.monthNum));
+          treeHtml += `<div class="tree-children">`;
+          for (const mNode of sortedMonths) {
+            const mKey = `${fNode.firm}|${yNode.year}|${mNode.monthFolder}`;
+            const mExpanded = state.expandedFirmMonths.has(mKey);
+            const mActive = sel.firm === fNode.firm && sel.year === yNode.year && sel.month === mNode.monthFolder && !sel.date;
+            treeHtml += `
+              <button class="tree-node-btn ${mActive ? 'active' : ''}" data-select-firm-month="${escapeHtml(fNode.firm)}||${escapeHtml(yNode.year)}||${escapeHtml(mNode.monthFolder)}" type="button">
+                <span>${mExpanded ? '▾' : '▸'}</span>
+                <span>📂 ${escapeHtml(mNode.monthFolder)}</span>
+                <span class="tree-node-count">${mNode.count}</span>
+              </button>
+            `;
+
+            if (mExpanded) {
+              const sortedDates = Array.from(mNode.dates.values()).sort((a, b) => b.date.localeCompare(a.date));
+              treeHtml += `<div class="tree-children">`;
+              for (const dNode of sortedDates) {
+                const dActive = sel.firm === fNode.firm && sel.date === dNode.date;
+                treeHtml += `
+                  <button class="tree-node-btn ${dActive ? 'active' : ''}" data-select-firm-date="${escapeHtml(fNode.firm)}||${escapeHtml(yNode.year)}||${escapeHtml(mNode.monthFolder)}||${escapeHtml(dNode.date)}" type="button">
+                    <span>📅</span>
+                    <span class="mono" style="font-size:12.5px;">${escapeHtml(dNode.date)}</span>
+                    <span class="tree-node-count">${dNode.count}</span>
+                  </button>
+                `;
+              }
+              treeHtml += `</div>`;
+            }
+          }
+          treeHtml += `</div>`;
+        }
+      }
+      treeHtml += `</div>`;
+    }
+    treeHtml += `</div>`;
+  }
+
+  // Group filtered bills by target date
+  const dateGroups = new Map();
+  for (const b of filtered) {
+    const keyDate = getTargetDate(b);
+    if (!dateGroups.has(keyDate)) dateGroups.set(keyDate, []);
+    dateGroups.get(keyDate).push(b);
+  }
+  const sortedGroupEntries = Array.from(dateGroups.entries()).sort((a, b) => b[0].localeCompare(a[0]));
+
+  const dateTypeLabel = dateMode === 'entered'
+    ? '📥 Entered'
+    : (dateMode === 'due' ? '⏰ Due Date' : '🧾 Bill Date');
+
+  const groupsHtml = sortedGroupEntries.length > 0
+    ? sortedGroupEntries.map(([dateStr, groupBills]) => {
+        const daySum = groupBills.reduce((s, b) => s + (Number(b.amount) || 0), 0);
+        return `
+          <div class="date-group-header">
+            <div class="date-group-title">
+              <span>${dateTypeLabel}: ${escapeHtml(formatReadableDate(dateStr))}</span>
+              <span class="mono" style="font-size:11.5px;color:var(--text-muted);">(${escapeHtml(dateStr)})</span>
+            </div>
+            <div class="date-group-sum tabular">${escapeHtml(formatMoney(daySum, currency))}</div>
+          </div>
+          <div class="bill-list">
+            ${groupBills.map(renderBillRowHtml).join('')}
+          </div>
+        `;
+      }).join('')
+    : `<div class="empty-state card">
+        <div class="empty-icon">🏢</div>
+        <div class="empty-title">No bills in this firm folder yet</div>
+        <p>Scan any bill — Gemini 3 AI will automatically read the Billed Firm ("Bill To") and create its firm &amp; date folders in Google Drive.</p>
+        <button class="btn btn-primary" id="firmEmptyScanBtn" type="button">📷 Scan &amp; Auto-Detect Firm</button>
+      </div>`;
+
+  const crumbs = [
+    `<button class="crumb-btn" data-fcrumb="root" type="button">📁 ${escapeHtml(rootName)}</button>`
+  ];
+  if (sel.firm) {
+    crumbs.push(`<span class="crumb-sep">/</span><button class="crumb-btn" data-fcrumb="firm" type="button">🏢 ${escapeHtml(sel.firm)}</button>`);
+  }
+  if (sel.year) {
+    crumbs.push(`<span class="crumb-sep">/</span><button class="crumb-btn" data-fcrumb="year" type="button">${escapeHtml(sel.year)}</button>`);
+  }
+  if (sel.month) {
+    crumbs.push(`<span class="crumb-sep">/</span><button class="crumb-btn" data-fcrumb="month" type="button">${escapeHtml(sel.month)}</button>`);
+  }
+  if (sel.date) {
+    crumbs.push(`<span class="crumb-sep">/</span><button class="crumb-btn" data-fcrumb="date" type="button">${escapeHtml(sel.date)}</button>`);
+  }
+
+  container.innerHTML = `
+    ${firmCardsHtml}
+    <div class="explorer-layout">
+      <aside class="tree-panel">
+        <div class="tree-title">Billed Firm Hierarchy</div>
+        <div class="segmented-toggle" role="tablist" aria-label="Firm date mode">
+          <button class="segmented-btn ${dateMode === 'bill' ? 'active' : ''}" data-firm-mode="bill" type="button">🧾 Bill</button>
+          <button class="segmented-btn ${dateMode === 'due' ? 'active' : ''}" data-firm-mode="due" type="button">⏰ Due</button>
+          <button class="segmented-btn ${dateMode === 'entered' ? 'active' : ''}" data-firm-mode="entered" type="button">📥 Entered</button>
+        </div>
+        ${treeHtml}
+      </aside>
+
+      <div>
+        <div class="breadcrumb-bar">
+          <div class="breadcrumbs">${crumbs.join('')}</div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="tabular" style="font-size:13px;font-weight:700;color:var(--text-secondary);">
+              ${filtered.length} bill${filtered.length === 1 ? '' : 's'} · ${escapeHtml(formatMoney(filteredTotal, currency))}
+            </span>
+            ${activeDriveFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeDriveFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+            <button class="btn btn-sm btn-primary" id="firmAddBillBtn" type="button">📷 Scan / Add Bill</button>
+          </div>
+        </div>
+        ${groupsHtml}
+      </div>
+    </div>
+  `;
+
+  // Bind top firm summary cards
+  container.querySelectorAll('[data-card-firm]').forEach(card => {
+    card.addEventListener('click', () => {
+      const firm = card.getAttribute('data-card-firm');
+      if (state.firmSelection.firm === firm && !state.firmSelection.year) {
+        state.firmSelection = { firm: null, year: null, month: null, date: null };
+      } else {
+        state.expandedFirms.add(firm);
+        const fNode = firmTree.get(firm);
+        const firstYr = fNode ? Array.from(fNode.years.keys()).sort((a, b) => b.localeCompare(a))[0] : null;
+        if (firstYr) state.expandedFirmYears.add(`${firm}|${firstYr}`);
+        state.firmSelection = { firm, year: null, month: null, date: null };
+      }
+      renderFirmsExplorer(container);
+    });
+  });
+
+  // Bind date-mode toggle
+  container.querySelectorAll('[data-firm-mode]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      state.firmDateMode = btn.getAttribute('data-firm-mode');
+      state.firmSelection = { firm: sel.firm, year: null, month: null, date: null };
+      renderFirmsExplorer(container);
+    });
+  });
+
+  // Bind tree nodes
+  container.querySelector('[data-firm-root]')?.addEventListener('click', () => {
+    state.firmSelection = { firm: null, year: null, month: null, date: null };
+    renderFirmsExplorer(container);
+  });
+
+  container.querySelectorAll('[data-select-firm]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const firm = btn.getAttribute('data-select-firm');
+      if (state.firmSelection.firm === firm && !state.firmSelection.year) {
+        if (state.expandedFirms.has(firm)) state.expandedFirms.delete(firm);
+        else state.expandedFirms.add(firm);
+      } else {
+        state.expandedFirms.add(firm);
+      }
+      state.firmSelection = { firm, year: null, month: null, date: null };
+      renderFirmsExplorer(container);
+    });
+  });
+
+  container.querySelectorAll('[data-select-firm-year]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const [firm, yr] = btn.getAttribute('data-select-firm-year').split('||');
+      const key = `${firm}|${yr}`;
+      if (state.firmSelection.firm === firm && state.firmSelection.year === yr && !state.firmSelection.month) {
+        if (state.expandedFirmYears.has(key)) state.expandedFirmYears.delete(key);
+        else state.expandedFirmYears.add(key);
+      } else {
+        state.expandedFirmYears.add(key);
+      }
+      state.expandedFirms.add(firm);
+      state.firmSelection = { firm, year: yr, month: null, date: null };
+      renderFirmsExplorer(container);
+    });
+  });
+
+  container.querySelectorAll('[data-select-firm-month]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const [firm, yr, mFolder] = btn.getAttribute('data-select-firm-month').split('||');
+      const mKey = `${firm}|${yr}|${mFolder}`;
+      if (state.firmSelection.firm === firm && state.firmSelection.month === mFolder && !state.firmSelection.date) {
+        if (state.expandedFirmMonths.has(mKey)) state.expandedFirmMonths.delete(mKey);
+        else state.expandedFirmMonths.add(mKey);
+      } else {
+        state.expandedFirmMonths.add(mKey);
+      }
+      state.expandedFirms.add(firm);
+      state.expandedFirmYears.add(`${firm}|${yr}`);
+      state.firmSelection = { firm, year: yr, month: mFolder, date: null };
+      renderFirmsExplorer(container);
+    });
+  });
+
+  container.querySelectorAll('[data-select-firm-date]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const [firm, yr, mFolder, d] = btn.getAttribute('data-select-firm-date').split('||');
+      state.expandedFirms.add(firm);
+      state.expandedFirmYears.add(`${firm}|${yr}`);
+      state.expandedFirmMonths.add(`${firm}|${yr}|${mFolder}`);
+      state.firmSelection = { firm, year: yr, month: mFolder, date: d };
+      renderFirmsExplorer(container);
+    });
+  });
+
+  // Breadcrumb navigation
+  container.querySelector('[data-fcrumb="root"]')?.addEventListener('click', () => {
+    state.firmSelection = { firm: null, year: null, month: null, date: null };
+    renderFirmsExplorer(container);
+  });
+  container.querySelector('[data-fcrumb="firm"]')?.addEventListener('click', () => {
+    state.firmSelection = { firm: sel.firm, year: null, month: null, date: null };
+    renderFirmsExplorer(container);
+  });
+  container.querySelector('[data-fcrumb="year"]')?.addEventListener('click', () => {
+    state.firmSelection = { firm: sel.firm, year: sel.year, month: null, date: null };
+    renderFirmsExplorer(container);
+  });
+  container.querySelector('[data-fcrumb="month"]')?.addEventListener('click', () => {
+    state.firmSelection = { firm: sel.firm, year: sel.year, month: sel.month, date: null };
+    renderFirmsExplorer(container);
+  });
+
+  document.getElementById('firmAddBillBtn')?.addEventListener('click', () => {
+    if (sel.firm) openBillFormModal(null, dateMode === 'bill' ? sel.date : null, sel.firm);
+    else triggerOneTapQuickScan();
+  });
+  document.getElementById('firmEmptyScanBtn')?.addEventListener('click', triggerOneTapQuickScan);
+  bindBillRowClicks(container);
+}
+
 // ---------- VIEW 3: All Bills ----------
 function getFilteredBills() {
   const f = state.filters;
@@ -1208,6 +1654,7 @@ function getFilteredBills() {
   const todayStr = getTodayISO();
 
   let list = storage.bills.filter(b => {
+    if (f.firm && f.firm !== 'all' && getBillFirm(b) !== f.firm) return false;
     if (f.dateBasis === 'overdue') {
       if (!b.dueDate || b.paid || b.dueDate > todayStr) return false;
     } else if (f.dateBasis === 'due' && f.month === 'all' && !b.dueDate) {
@@ -1223,6 +1670,7 @@ function getFilteredBills() {
     if (f.exactDate && basisDate !== f.exactDate) return false;
     if (q) {
       const hay = [
+        getBillFirm(b),
         b.vendor,
         b.notes,
         b.date,
@@ -1263,14 +1711,15 @@ function getFilteredBills() {
 }
 
 function exportBillsToCsv(bills) {
-  const headers = ['Bill Date', 'Due Date', 'Payment Status', 'Entered Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
+  const headers = ['Billed Firm', 'Vendor', 'Bill Date', 'Due Date', 'Payment Status', 'Entered Date', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const rows = bills.map(b => [
+    getBillFirm(b),
+    b.vendor,
     b.date,
     b.dueDate || '',
     b.paid ? 'Paid' : (b.dueDate ? 'Unpaid' : ''),
     getBillEnteredDate(b),
-    b.vendor,
     Number(b.amount || 0).toFixed(2),
     b.currency || state.settings.currency,
     getCategoryMeta(b.category).label,
@@ -1308,12 +1757,17 @@ function renderAllBills(container) {
   );
   const monthOpts = Array.from(monthSet).sort((a, b) => b.localeCompare(a));
 
+  const knownFirms = getKnownFirms(storage.bills);
   const filtered = getFilteredBills();
   const sum = filtered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
 
   container.innerHTML = `
     <div class="filters-bar">
-      <input class="input" type="search" id="billSearchInput" placeholder="Search vendor, notes, bill date, entered date..." value="${escapeHtml(f.query)}" />
+      <input class="input" type="search" id="billSearchInput" placeholder="Search firm, vendor, notes, dates..." value="${escapeHtml(f.query)}" />
+      <select class="select" id="billFirmFilter" title="Filter by Billed Firm">
+        <option value="all">🏢 All Firms</option>
+        ${knownFirms.map(fn => `<option value="${escapeHtml(fn)}" ${f.firm === fn ? 'selected' : ''}>🏢 ${escapeHtml(fn)}</option>`).join('')}
+      </select>
       <select class="select" id="billDateBasisFilter" title="Choose which date to filter by">
         <option value="bill" ${f.dateBasis === 'bill' ? 'selected' : ''}>🧾 Filter: Bill Date</option>
         <option value="due" ${f.dateBasis === 'due' ? 'selected' : ''}>⏰ Filter: Has Due Date</option>
@@ -1383,6 +1837,10 @@ function renderAllBills(container) {
     if (csvBtn) csvBtn.disabled = nextFiltered.length === 0;
   });
 
+  document.getElementById('billFirmFilter').addEventListener('change', (e) => {
+    state.filters.firm = e.target.value;
+    renderAllBills(container);
+  });
   document.getElementById('billDateBasisFilter').addEventListener('change', (e) => {
     state.filters.dateBasis = e.target.value;
     state.filters.month = 'all';
@@ -1434,7 +1892,7 @@ function renderSettings(container) {
           ${isDrive ? `
             <div style="padding:12px 14px;border-radius:10px;background:var(--primary-light);border:1px solid var(--primary-border);margin-bottom:16px;font-size:13.5px;line-height:1.55;">
               <div><strong>Global Account:</strong> ${escapeHtml(user?.name || 'Google Drive')} ${user?.email ? `(${escapeHtml(user.email)})` : ''}</div>
-              <div><strong>Folder format:</strong> <span class="mono">${escapeHtml(storage.rootFolderName)}/YYYY/MM-Month/YYYY-MM-DD/</span></div>
+              <div><strong>Folder format:</strong> <span class="mono">${escapeHtml(storage.rootFolderName)}/&lt;Billed Firm&gt;/YYYY/MM-Month/YYYY-MM-DD/</span></div>
               <div><strong>Multi-Device Access:</strong> Automatic — new devices connect instantly with zero Google login.</div>
             </div>
             <div style="display:flex;gap:10px;flex-wrap:wrap;">
@@ -1676,6 +2134,9 @@ function renderCurrentView() {
     case 'folders':
       renderDateFolders(container);
       break;
+    case 'firms':
+      renderFirmsExplorer(container);
+      break;
     case 'bills':
       renderAllBills(container);
       break;
@@ -1697,8 +2158,16 @@ function populateFormSelects() {
 
 function updateDrivePathPreview() {
   const dateVal = document.getElementById('billDateInput').value || getTodayISO();
-  const seg = getDateFolderSegments(dateVal, storage.rootFolderName || 'Bills');
-  document.getElementById('drivePathText').textContent = `Drive Folder (by Bill Date): ${seg.pathString}/`;
+  const firmVal = document.getElementById('billFirmInput')?.value || 'General';
+  const seg = getDateFolderSegments(dateVal, storage.rootFolderName || 'Bills', firmVal);
+  document.getElementById('drivePathText').textContent = `Drive Folder: ${seg.pathString}/`;
+}
+
+function populateKnownFirmsDatalist() {
+  const dl = document.getElementById('knownFirmsList');
+  if (!dl) return;
+  const firms = getKnownFirms(storage.bills);
+  dl.innerHTML = firms.map(f => `<option value="${escapeHtml(f)}"></option>`).join('');
 }
 
 function setScanBanner(mode, message = '') {
@@ -1758,13 +2227,15 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
     const detected = await scanBillFile(
       file,
       state.settings.currency || 'INR',
-      (statusMsg) => setScanBanner('scanning', `✨ ${statusMsg}`)
+      (statusMsg) => setScanBanner('scanning', `✨ ${statusMsg}`),
+      getKnownFirms(storage.bills)
     );
 
     if (!document.getElementById('billFormModal').classList.contains('open')) {
       return;
     }
 
+    const firmEl = document.getElementById('billFirmInput');
     const vendorEl = document.getElementById('billVendorInput');
     const dateEl = document.getElementById('billDateInput');
     const dueDateEl = document.getElementById('billDueDateInput');
@@ -1772,6 +2243,11 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
     const curEl = document.getElementById('billCurrencyInput');
     const catEl = document.getElementById('billCategoryInput');
     const notesEl = document.getElementById('billNotesInput');
+
+    if (detected.firm && firmEl && (overwriteAll || !firmEl.value.trim())) {
+      firmEl.value = detected.firm;
+      updateDrivePathPreview();
+    }
 
     if (detected.date && (overwriteAll || !dateEl.value)) {
       dateEl.value = detected.date;
@@ -1884,7 +2360,7 @@ function addFilesToForm(fileList, autoScan = true, fromQuickScan = false) {
   }
 }
 
-function openBillFormModal(bill = null, defaultDate = null) {
+function openBillFormModal(bill = null, defaultDate = null, defaultFirm = null) {
   if (!storage.isDriveConnected()) {
     showToast('Finish the one-time global Google Drive setup first.', 'info');
     navigateTo('settings');
@@ -1895,10 +2371,12 @@ function openBillFormModal(bill = null, defaultDate = null) {
   state.pendingNewFiles.forEach(p => p.previewUrl && URL.revokeObjectURL(p.previewUrl));
   state.pendingNewFiles = [];
   state.removedExistingFileIds = [];
+  populateKnownFirmsDatalist();
 
   document.getElementById('billModalTitle').textContent = bill ? 'Edit Bill' : 'Scan or Add Bill';
   document.getElementById('submitBillBtn').textContent = bill ? 'Update in Drive' : 'Upload to Google Drive';
   document.getElementById('billIdInput').value = bill?.id || '';
+  document.getElementById('billFirmInput').value = bill ? getBillFirm(bill) : (defaultFirm || '');
   document.getElementById('billDateInput').value = bill?.date || defaultDate || getTodayISO();
   document.getElementById('billDueDateInput').value = bill?.dueDate || '';
   document.getElementById('billEnteredDateInput').value = bill ? getBillEnteredDate(bill) : getTodayISO();
@@ -1938,6 +2416,7 @@ async function handleBillFormSubmit(e) {
 
   const billInput = {
     id: document.getElementById('billIdInput').value || undefined,
+    firm: normalizeFirmName(document.getElementById('billFirmInput').value, getKnownFirms(storage.bills)),
     date: document.getElementById('billDateInput').value,
     dueDate: document.getElementById('billDueDateInput').value || '',
     paid: document.getElementById('billPaidInput').checked,
@@ -1969,9 +2448,12 @@ async function handleBillFormSubmit(e) {
       (msg) => { progressText.textContent = msg; }
     );
 
-    const seg = getDateFolderSegments(saved.date, storage.rootFolderName || 'Bills');
+    const seg = getDateFolderSegments(saved.date, storage.rootFolderName || 'Bills', saved.firm);
     state.expandedYears.add(seg.year);
     state.expandedMonths.add(`${seg.year}/${seg.month}`);
+    state.expandedFirms.add(saved.firm);
+    state.expandedFirmYears.add(`${saved.firm}|${seg.year}`);
+    state.expandedFirmMonths.add(`${saved.firm}|${seg.year}|${seg.month}`);
 
     closeBillFormModal();
     updateChrome();
@@ -2001,6 +2483,10 @@ async function openBillDetailModal(bill) {
       <div class="detail-stat">
         <div class="detail-stat-label">Amount</div>
         <div class="detail-stat-val tabular" style="color:var(--primary-text);font-size:17px;">${escapeHtml(formatMoney(bill.amount, bill.currency || state.settings.currency))}</div>
+      </div>
+      <div class="detail-stat">
+        <div class="detail-stat-label">🏢 Billed Firm</div>
+        <div class="detail-stat-val">${escapeHtml(getBillFirm(bill))}</div>
       </div>
       <div class="detail-stat">
         <div class="detail-stat-label">🧾 Bill Date (On Bill)</div>
@@ -2215,6 +2701,7 @@ function bindGlobalEvents() {
   document.getElementById('closeBillModalBtn')?.addEventListener('click', closeBillFormModal);
   document.getElementById('cancelBillModalBtn')?.addEventListener('click', closeBillFormModal);
   document.getElementById('billDateInput')?.addEventListener('change', updateDrivePathPreview);
+  document.getElementById('billFirmInput')?.addEventListener('input', updateDrivePathPreview);
   document.getElementById('billForm')?.addEventListener('submit', handleBillFormSubmit);
 
   document.getElementById('cameraFileInput')?.addEventListener('change', (e) => {

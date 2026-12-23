@@ -5,7 +5,8 @@ import {
   getAccessToken,
   driveFetch,
   ensureDateFolderHierarchy,
-  buildDriveFileName
+  buildDriveFileName,
+  normalizeFirmName
 } from './_drive.js';
 
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
@@ -30,15 +31,17 @@ export async function POST(request) {
       if (!bill?.date || !bill?.vendor) {
         return Response.json({ error: 'Bill metadata is required.' }, { status: 400 });
       }
-      const hierarchy = await ensureDateFolderHierarchy(token, bill.date, cfg.rootFolderName);
+      const safeFirm = normalizeFirmName(bill.firm);
+      const hierarchy = await ensureDateFolderHierarchy(token, bill.date, cfg.rootFolderName, safeFirm);
       const driveName = buildDriveFileName(bill, originalName || 'receipt.pdf', Number(index) || 0);
       const metadata = {
         name: driveName,
         parents: [hierarchy.dateId],
-        description: `${bill.vendor} | Bill Date: ${bill.date}${bill.dueDate ? ' | Due: ' + bill.dueDate : ''} | Entered: ${bill.enteredDate || bill.date} | ${bill.currency || 'INR'} ${bill.amount || 0}${bill.notes ? ' — ' + bill.notes : ''}`,
+        description: `[${safeFirm}] ${bill.vendor} | Bill Date: ${bill.date}${bill.dueDate ? ' | Due: ' + bill.dueDate : ''} | Entered: ${bill.enteredDate || bill.date} | ${bill.currency || 'INR'} ${bill.amount || 0}${bill.notes ? ' — ' + bill.notes : ''}`,
         appProperties: {
           billVault: 'true',
           billId: String(bill.id || ''),
+          billFirm: safeFirm.slice(0, 80),
           billDate: String(bill.date),
           dueDate: String(bill.dueDate || ''),
           enteredDate: String(bill.enteredDate || new Date().toISOString().slice(0, 10)),
@@ -76,6 +79,7 @@ export async function POST(request) {
       return Response.json({
         uploadUrl,
         driveName,
+        firmId: hierarchy.firmId,
         folderId: hierarchy.dateId,
         folderPath: hierarchy.pathString
       });
@@ -88,8 +92,10 @@ export async function POST(request) {
       return Response.json({ error: 'Missing file in form data.' }, { status: 400 });
     }
 
+    const safeFirm = normalizeFirmName(form.get('firm'));
     const bill = {
       id: String(form.get('billId') || ''),
+      firm: safeFirm,
       date: String(form.get('date') || ''),
       dueDate: String(form.get('dueDate') || ''),
       enteredDate: String(form.get('enteredDate') || new Date().toISOString().slice(0, 10)),
@@ -103,16 +109,17 @@ export async function POST(request) {
     const originalName = String(form.get('originalName') || file.name || 'receipt.jpg');
     const mimeType = file.type || 'application/octet-stream';
 
-    const hierarchy = await ensureDateFolderHierarchy(token, bill.date, cfg.rootFolderName);
+    const hierarchy = await ensureDateFolderHierarchy(token, bill.date, cfg.rootFolderName, safeFirm);
     const driveName = buildDriveFileName(bill, originalName, index);
 
     const metadata = {
       name: driveName,
       parents: [hierarchy.dateId],
-      description: `${bill.vendor} | Bill Date: ${bill.date}${bill.dueDate ? ' | Due: ' + bill.dueDate : ''} | Entered: ${bill.enteredDate} | ${bill.currency} ${bill.amount}${bill.notes ? ' — ' + bill.notes : ''}`,
+      description: `[${safeFirm}] ${bill.vendor} | Bill Date: ${bill.date}${bill.dueDate ? ' | Due: ' + bill.dueDate : ''} | Entered: ${bill.enteredDate} | ${bill.currency} ${bill.amount}${bill.notes ? ' — ' + bill.notes : ''}`,
       appProperties: {
         billVault: 'true',
         billId: bill.id,
+        billFirm: safeFirm.slice(0, 80),
         billDate: bill.date,
         dueDate: bill.dueDate,
         enteredDate: bill.enteredDate,

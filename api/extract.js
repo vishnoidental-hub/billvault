@@ -4,7 +4,8 @@ import {
   getEnvConfig,
   verifyPin,
   getAccessToken,
-  resolveGeminiConfig
+  resolveGeminiConfig,
+  normalizeFirmName
 } from './_drive.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -110,6 +111,11 @@ export async function POST(request) {
     const file = form.get('file');
     const defaultCurrency = String(form.get('defaultCurrency') || 'INR').toUpperCase();
     const todayISO = String(form.get('todayISO') || new Date().toISOString().slice(0, 10));
+    let existingFirms = [];
+    try {
+      const parsedFirms = JSON.parse(String(form.get('existingFirms') || '[]'));
+      if (Array.isArray(parsedFirms)) existingFirms = parsedFirms.filter(Boolean);
+    } catch {}
 
     if (!file || typeof file === 'string') {
       return Response.json({ error: 'Missing bill file.' }, { status: 400 });
@@ -123,9 +129,15 @@ export async function POST(request) {
 
 Examine every corner of the image/PDF carefully and verify each field before answering:
 
-1. VENDOR / SELLER vs BUYER (CRITICAL):
-   - Identify BOTH the SELLER/ISSUER (the business that printed/issued the bill — usually in the top letterhead, logo, seller GSTIN, or bottom "For <Business Name>" stamp) AND the BUYER/CUSTOMER ("Bill To", "Buyer", "Customer", "M/s", "Patient", "Dr.", e.g. "Vishnoi Hospital" or "Vishnoi Dental").
-   - "sellerVendorName" MUST be the SELLER/SUPPLIER/MERCHANT who issued the bill — NEVER put the buyer/customer/clinic receiving the bill!
+1. VENDOR / SELLER vs BILLED FIRM / BUYER (CRITICAL):
+   - Identify TWO distinct parties on the bill:
+     a) "sellerVendorName" = The VENDOR / SUPPLIER / MERCHANT who issued/sold the bill (top letterhead, logo, seller GSTIN, or bottom "For <Supplier>" stamp). NEVER put the buyer firm here!
+     b) "billedFirmName" = The BILLED FIRM / BUYER / CUSTOMER / ENTITY to whom the bill is issued ("Bill To", "Billed To", "Buyer", "Customer", "Consignee", "Party Name", "M/s", e.g. "Vishnoi Hospital", "Vishnoi Dental", etc.).
+   - Rules for "billedFirmName":
+     * Strip prefixes like "M/s", "M/s.", "Messrs", "Bill To:", "To," and strip street addresses/GSTINs — return ONLY the clean organization/person name in Title Case (e.g. "Vishnoi Hospital").
+     * Existing firms already in this vault: ${existingFirms.length > 0 ? JSON.stringify(existingFirms) : '[]'}. If the billed firm on the document refers to the SAME entity as one of those existing firms (even if abbreviated or uppercase like "VISHNOI HOSP." vs "Vishnoi Hospital"), return the EXACT existing firm name so it groups cleanly into that folder!
+     * If it is a brand-new billed firm not in that list, return its clean Title Case name so a new firm folder is auto-created.
+     * If NO buyer / billed-to firm or customer name is written anywhere on the receipt (e.g. a generic walk-in cash slip), return "General".
 
 2. BILL DATE (CRITICAL — INDIAN DD/MM/YYYY CONVENTION):
    - Locate the "Invoice Date", "Bill Date", or "Date" of purchase (DO NOT confuse with Mfg Date, Exp Date, Due Date, or Birth Date).
@@ -193,7 +205,7 @@ Examine every corner of the image/PDF carefully and verify each field before ans
           properties: {
             verificationSteps: { type: 'STRING' },
             sellerVendorName: { type: 'STRING' },
-            buyerCustomerName: { type: 'STRING' },
+            billedFirmName: { type: 'STRING' },
             rawDatePrinted: { type: 'STRING' },
             date: { type: 'STRING' },
             rawDueDateFound: { type: 'STRING' },
@@ -209,6 +221,7 @@ Examine every corner of the image/PDF carefully and verify each field before ans
           required: [
             'verificationSteps',
             'sellerVendorName',
+            'billedFirmName',
             'rawDatePrinted',
             'date',
             'rawDueDateFound',
@@ -281,11 +294,14 @@ Examine every corner of the image/PDF carefully and verify each field before ans
       noteParts.push(String(parsed.itemsSummary).trim());
     }
 
+    const safeFirm = normalizeFirmName(parsed.billedFirmName, existingFirms);
+
     return Response.json({
       aiAvailable: true,
       engine: usedModel,
       extracted: {
         vendor: String(parsed.sellerVendorName || '').trim() || 'Bill Receipt',
+        firm: safeFirm,
         date: safeDate,
         dueDate: safeDueDate,
         rawDatePrinted: String(parsed.rawDatePrinted || '').trim(),

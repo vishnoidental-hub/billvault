@@ -8,7 +8,8 @@ import {
   saveBillsIndex,
   ensureDateFolderHierarchy,
   moveFileToDateFolder,
-  trashFile
+  trashFile,
+  normalizeFirmName
 } from './_drive.js';
 
 export async function GET(request) {
@@ -69,11 +70,13 @@ export async function POST(request) {
 
     const token = await getAccessToken();
     const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName);
+    const knownFirms = Array.from(new Set(bills.map(b => b.firm).filter(Boolean)));
 
     const id = billInput.id || crypto.randomUUID();
     const now = new Date().toISOString();
     const existingBill = bills.find(b => b.id === id);
-    const hierarchy = await ensureDateFolderHierarchy(token, billInput.date, cfg.rootFolderName);
+    const safeFirm = normalizeFirmName(billInput.firm, knownFirms);
+    const hierarchy = await ensureDateFolderHierarchy(token, billInput.date, cfg.rootFolderName, safeFirm);
 
     // Trash removed attachments
     for (const fid of removedFileIds) {
@@ -84,15 +87,17 @@ export async function POST(request) {
       f => !removedFileIds.includes(f.id) && !removedFileIds.includes(f.driveFileId)
     );
 
-    // If bill date changed, move existing attachments to the new date folder in Google Drive
-    if (existingBill && existingBill.date !== billInput.date && finalFiles.length > 0) {
+    // If bill date OR billed firm changed, move existing attachments to the new Bills/<Firm>/YYYY/MM/Date folder in Google Drive
+    const firmChanged = existingBill && normalizeFirmName(existingBill.firm) !== safeFirm;
+    const dateChanged = existingBill && existingBill.date !== billInput.date;
+    if ((dateChanged || firmChanged) && finalFiles.length > 0) {
       const movedFiles = [];
       for (const f of finalFiles) {
         if (f.driveFileId && f.folderId !== hierarchy.dateId) {
-          const moved = await moveFileToDateFolder(token, f.driveFileId, f.folderId, billInput.date, cfg.rootFolderName);
+          const moved = await moveFileToDateFolder(token, f.driveFileId, f.folderId, billInput.date, cfg.rootFolderName, safeFirm);
           movedFiles.push({ ...f, folderId: moved.folderId, folderPath: moved.folderPath });
         } else {
-          movedFiles.push(f);
+          movedFiles.push({ ...f, folderPath: hierarchy.pathString });
         }
       }
       finalFiles = movedFiles;
@@ -111,6 +116,8 @@ export async function POST(request) {
 
     const billRecord = {
       id,
+      firm: safeFirm,
+      firmId: hierarchy.firmId,
       date: billInput.date,
       dueDate,
       paid: isPaid,

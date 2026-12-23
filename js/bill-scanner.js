@@ -53,11 +53,11 @@ export async function prepareScanImage(file) {
 /**
  * Sends bill image/PDF to /api/extract (Gemini 3 Vision) and returns verified structured bill fields.
  */
-export async function scanBillFile(file, defaultCurrency = 'INR', onStatus = null) {
+export async function scanBillFile(file, defaultCurrency = 'INR', onStatus = null, existingFirms = []) {
   const todayISO = getTodayISO();
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
 
-  if (onStatus) onStatus('Reading bill with Gemini 3 AI Vision...');
+  if (onStatus) onStatus('Reading bill & billed firm with Gemini 3 AI Vision...');
 
   const prepared = isPdf ? file : await prepareScanImage(file);
 
@@ -65,6 +65,7 @@ export async function scanBillFile(file, defaultCurrency = 'INR', onStatus = nul
   form.append('file', prepared);
   form.append('defaultCurrency', defaultCurrency);
   form.append('todayISO', todayISO);
+  form.append('existingFirms', JSON.stringify(existingFirms || []));
 
   const headers = {};
   const pin = loadSavedPin();
