@@ -677,6 +677,61 @@ button {
   color: var(--text-secondary);
 }
 
+.bill-due-col {
+  min-width: 148px;
+  text-align: left;
+  padding: 0 10px;
+  border-left: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.bill-col-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  margin-bottom: 3px;
+}
+
+.due-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 650;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+.due-badge.overdue {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.due-badge.soon {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.due-badge.upcoming {
+  background: var(--primary-light);
+  color: var(--primary-text);
+}
+
+.due-none {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.date-triple-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
 .bill-right {
   text-align: right;
   flex-shrink: 0;
@@ -1117,7 +1172,7 @@ button {
 
 .segmented-toggle {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, 1fr);
   gap: 4px;
   padding: 3px;
   background: var(--surface-subtle);
@@ -1454,8 +1509,16 @@ button {
   .content-wrap {
     padding: 16px 14px 32px;
   }
-  .form-grid, .detail-meta-grid {
+  .form-grid, .detail-meta-grid, .date-triple-grid {
     grid-template-columns: 1fr;
+  }
+  .bill-row {
+    flex-wrap: wrap;
+  }
+  .bill-due-col {
+    min-width: auto;
+    padding: 6px 0 0;
+    border-left: none;
   }
   .toast-container {
     bottom: calc(var(--bottom-nav-h) + 12px);

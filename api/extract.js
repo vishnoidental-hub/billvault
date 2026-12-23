@@ -135,16 +135,26 @@ Examine every corner of the image/PDF carefully and verify each field before ans
      * Handle 2-digit years accurately (e.g. 22-12-26 -> 2026-12-22).
      * Only if NO bill date is printed anywhere on the document, use "${todayISO}".
 
-3. FINAL TOTAL AMOUNT (CRITICAL — DO NOT PICK SUBTOTALS OR TAXES):
+3. DUE DATE — PRINTED OR HANDWRITTEN (CRITICAL):
+   - Carefully inspect the ENTIRE document (top, margins, header, footer, stamps, and pen/marker ink notes) for a Payment Due Date — it may be PRINTED or HANDWRITTEN!
+   - Look for:
+     * Printed labels: "Due Date", "Payment Due", "Pay By", "Pay Before", "Due On", "Last Date" (common on supplier invoices, electricity, water, broadband, credit bills).
+     * Handwritten annotations in pen/marker: e.g. handwritten "Due 15/1/27", "Due: 10-01-2027", "D.D. 05/01", "Pay 25/12", or a second handwritten future date written in ink on the bill.
+     * Credit terms: if explicit credit days are printed or handwritten (e.g. "Credit: 30 days", "Net 15 Days") and no calendar due date is written, compute Bill Date + those days.
+   - Record what you saw in "rawDueDateFound" (or "" if none).
+   - Convert strictly using Indian DD/MM/YYYY convention into YYYY-MM-DD in "dueDate" (if a handwritten due date omits the year like "15/01" on a Dec 2026 bill, infer the logical upcoming year "2027-01-15").
+   - IMPORTANT: Do NOT confuse medicine/product Expiry Date ("Exp 12/2028" inside an item table) with Bill Payment Due Date! If there is NO due date or credit term on the bill, set "dueDate" to "" (empty string).
+
+4. FINAL TOTAL AMOUNT (CRITICAL — DO NOT PICK SUBTOTALS OR TAXES):
    - Read all amount rows carefully: taxable subtotal, CGST/SGST/IGST/VAT, discount, shipping, round-off, and the FINAL payable total ("Grand Total", "Net Amount", "Net Payable", "Total Amount", "Bill Amount", "Total", or final handwritten total with "/-", e.g. "1,450/-").
    - Handle Indian lakh/thousand comma grouping accurately (e.g. "1,25,400.00" = 125400).
    - Do NOT pick Cash Tendered, Change Returned, HSN codes, quantities, phone numbers, pin codes, or single line items when a total exists.
    - Put the exact final payable amount as a number in "finalTotalAmount".
 
-4. CURRENCY:
+5. CURRENCY:
    - Choose from [${ALLOWED_CURRENCIES.join(', ')}]. Recognize ₹, Rs, Rs., INR, "/-" as "INR". Default to "${defaultCurrency}" if no symbol is shown.
 
-5. CATEGORY:
+6. CATEGORY:
    - Pick the single best category from [${ALLOWED_CATEGORIES.join(', ')}]:
      * medical: dental/medical suppliers, medicines, pharmacies, lab tests, surgical/clinic consumables, health
      * office: clinic/office equipment, stationery, printing, courier, professional/B2B services
@@ -157,7 +167,7 @@ Examine every corner of the image/PDF carefully and verify each field before ans
      * shopping: electronics, appliances, clothing, general retail
      * other: anything else
 
-6. INVOICE NUMBER & ITEMS SUMMARY:
+7. INVOICE NUMBER & ITEMS SUMMARY:
    - Extract "invoiceNumber" if visible (e.g. "INV-2048"), otherwise "".
    - Summarize 1-4 main items/services in "itemsSummary" concisely (max 90 chars).`;
 
@@ -186,6 +196,8 @@ Examine every corner of the image/PDF carefully and verify each field before ans
             buyerCustomerName: { type: 'STRING' },
             rawDatePrinted: { type: 'STRING' },
             date: { type: 'STRING' },
+            rawDueDateFound: { type: 'STRING' },
+            dueDate: { type: 'STRING' },
             subtotalAmount: { type: 'NUMBER' },
             taxAmount: { type: 'NUMBER' },
             finalTotalAmount: { type: 'NUMBER' },
@@ -199,6 +211,8 @@ Examine every corner of the image/PDF carefully and verify each field before ans
             'sellerVendorName',
             'rawDatePrinted',
             'date',
+            'rawDueDateFound',
+            'dueDate',
             'finalTotalAmount',
             'currency',
             'category',
@@ -253,6 +267,7 @@ Examine every corner of the image/PDF carefully and verify each field before ans
     const parsed = JSON.parse(rawText);
 
     const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(parsed.date || '') ? parsed.date : todayISO;
+    const safeDueDate = /^\d{4}-\d{2}-\d{2}$/.test(parsed.dueDate || '') ? parsed.dueDate : '';
     const safeCat = ALLOWED_CATEGORIES.includes(parsed.category) ? parsed.category : 'other';
     const safeCur = ALLOWED_CURRENCIES.includes((parsed.currency || '').toUpperCase())
       ? parsed.currency.toUpperCase()
@@ -272,7 +287,9 @@ Examine every corner of the image/PDF carefully and verify each field before ans
       extracted: {
         vendor: String(parsed.sellerVendorName || '').trim() || 'Bill Receipt',
         date: safeDate,
+        dueDate: safeDueDate,
         rawDatePrinted: String(parsed.rawDatePrinted || '').trim(),
+        rawDueDateFound: String(parsed.rawDueDateFound || '').trim(),
         amount: Math.max(0, Number(parsed.finalTotalAmount) || 0),
         currency: safeCur,
         category: safeCat,

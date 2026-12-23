@@ -164,13 +164,21 @@
             <div class="file-preview-list" id="formFilePreviewList"></div>
           </div>
 
-          <div class="form-field">
-            <label class="form-label" for="billDateInput">Bill Date (On Bill) *</label>
-            <input class="input" type="date" id="billDateInput" required />
-          </div>
-          <div class="form-field">
-            <label class="form-label" for="billEnteredDateInput">Entered Date (In App)</label>
-            <input class="input" type="date" id="billEnteredDateInput" required />
+          <div class="form-field full">
+            <div class="date-triple-grid">
+              <div class="form-field">
+                <label class="form-label" for="billDateInput">🧾 Bill Date (On Bill) *</label>
+                <input class="input" type="date" id="billDateInput" required />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="billDueDateInput">⏰ Due Date (Optional)</label>
+                <input class="input" type="date" id="billDueDateInput" />
+              </div>
+              <div class="form-field">
+                <label class="form-label" for="billEnteredDateInput">📥 Entered Date (In App)</label>
+                <input class="input" type="date" id="billEnteredDateInput" required />
+              </div>
+            </div>
           </div>
 
           <div class="form-field full">

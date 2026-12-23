@@ -1,5 +1,5 @@
 // BillVault Service Worker — Offline App Shell Cache (never caches /api/*)
-const CACHE_NAME = 'billvault-shell-v6';
+const CACHE_NAME = 'billvault-shell-v7';
 const APP_SHELL = [
   './',
   './index.html',

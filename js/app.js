@@ -112,10 +112,55 @@ function getBillEnteredDate(bill) {
   return bill.enteredDate || (bill.createdAt ? String(bill.createdAt).slice(0, 10) : bill.date);
 }
 
+function getDueStatusInfo(dueDateStr) {
+  if (!dueDateStr) return null;
+  const todayStr = getTodayISO();
+  const [ty, tm, td] = todayStr.split('-').map(Number);
+  const [dy, dm, dd] = dueDateStr.split('-').map(Number);
+  if (!dy || !dm || !dd) return null;
+  const todayMs = new Date(ty, tm - 1, td).getTime();
+  const dueMs = new Date(dy, dm - 1, dd).getTime();
+  const diffDays = Math.round((dueMs - todayMs) / 86400000);
+
+  if (diffDays < 0) {
+    return {
+      cls: 'overdue',
+      icon: '⚠️',
+      sub: `${Math.abs(diffDays)}d overdue`,
+      formatted: formatReadableDate(dueDateStr)
+    };
+  }
+  if (diffDays === 0) {
+    return {
+      cls: 'soon',
+      icon: '⏰',
+      sub: 'Due today',
+      formatted: formatReadableDate(dueDateStr)
+    };
+  }
+  if (diffDays <= 3) {
+    return {
+      cls: 'soon',
+      icon: '⏰',
+      sub: `In ${diffDays}d`,
+      formatted: formatReadableDate(dueDateStr)
+    };
+  }
+  return {
+    cls: 'upcoming',
+    icon: '📅',
+    sub: '',
+    formatted: formatReadableDate(dueDateStr)
+  };
+}
+
 function buildDateTree(bills, rootFolderName, dateMode = 'bill') {
   const tree = new Map();
   for (const b of bills) {
-    const targetDate = dateMode === 'entered' ? getBillEnteredDate(b) : b.date;
+    const targetDate = dateMode === 'entered'
+      ? getBillEnteredDate(b)
+      : (dateMode === 'due' ? (b.dueDate || '') : b.date);
+    if (!targetDate) continue;
     const seg = getDateFolderSegments(targetDate, rootFolderName);
     if (!tree.has(seg.year)) {
       tree.set(seg.year, { year: seg.year, total: 0, count: 0, months: new Map() });
@@ -360,6 +405,12 @@ function renderBillRowHtml(bill) {
   const cat = getCategoryMeta(bill.category);
   const fileCount = (bill.files || []).length;
   const enteredDate = getBillEnteredDate(bill);
+  const dueInfo = getDueStatusInfo(bill.dueDate);
+
+  const dueColHtml = dueInfo
+    ? `<span class="due-badge ${dueInfo.cls} tabular" title="Due Date">${dueInfo.icon} ${escapeHtml(dueInfo.formatted)}${dueInfo.sub ? ` · ${escapeHtml(dueInfo.sub)}` : ''}</span>`
+    : `<span class="due-none">—</span>`;
+
   return `
     <div class="bill-row" data-bill-id="${escapeHtml(bill.id)}" role="button" tabindex="0">
       <div class="bill-cat-icon" style="background:${cat.bg};color:${cat.color};">${cat.icon}</div>
@@ -373,6 +424,10 @@ function renderBillRowHtml(bill) {
           <span>• ${escapeHtml(cat.label)}</span>
           <span class="bill-folder-chip">📁 ${escapeHtml(bill.folderPath)}</span>
         </div>
+      </div>
+      <div class="bill-due-col">
+        <div class="bill-col-label">Due Date</div>
+        ${dueColHtml}
       </div>
       <div class="bill-right">
         <div class="bill-amount tabular">${escapeHtml(formatMoney(bill.amount, bill.currency || state.settings.currency))}</div>
@@ -551,14 +606,18 @@ function renderDateFolders(container) {
   const rootName = storage.rootFolderName || 'Bills';
   const currency = state.settings.currency || 'INR';
   const dateMode = state.folderDateMode || 'bill';
-  const getTargetDate = (b) => (dateMode === 'entered' ? getBillEnteredDate(b) : b.date);
+  const getTargetDate = (b) => {
+    if (dateMode === 'entered') return getBillEnteredDate(b);
+    if (dateMode === 'due') return b.dueDate || '';
+    return b.date;
+  };
 
   const tree = buildDateTree(bills, rootName, dateMode);
   const sel = state.folderSelection;
 
   const sortedYears = Array.from(tree.values()).sort((a, b) => b.year.localeCompare(a.year));
 
-  let filtered = bills;
+  let filtered = dateMode === 'due' ? bills.filter(b => Boolean(b.dueDate)) : bills;
   let activeFolderId = dateMode === 'bill' ? storage.rootFolderId : null;
   if (sel.year) {
     filtered = filtered.filter(b => getDateFolderSegments(getTargetDate(b), rootName).year === sel.year);
@@ -579,8 +638,8 @@ function renderDateFolders(container) {
   let treeHtml = `
     <button class="tree-node-btn ${!sel.year ? 'active' : ''}" data-select-root="1" type="button">
       <span>🗂️</span>
-      <span>${escapeHtml(rootName)} (All)</span>
-      <span class="tree-node-count">${bills.length}</span>
+      <span>${escapeHtml(rootName)} (${dateMode === 'due' ? 'With Due Date' : 'All'})</span>
+      <span class="tree-node-count">${dateMode === 'due' ? bills.filter(b => Boolean(b.dueDate)).length : bills.length}</span>
     </button>
   `;
 
@@ -639,7 +698,9 @@ function renderDateFolders(container) {
   }
   const sortedGroupEntries = Array.from(dateGroups.entries()).sort((a, b) => b[0].localeCompare(a[0]));
 
-  const dateTypeLabel = dateMode === 'entered' ? '📥 Entered' : '🧾 Bill Date';
+  const dateTypeLabel = dateMode === 'entered'
+    ? '📥 Entered'
+    : (dateMode === 'due' ? '⏰ Due Date' : '🧾 Bill Date');
   const groupsHtml = sortedGroupEntries.length > 0
     ? sortedGroupEntries.map(([dateStr, groupBills]) => {
         const daySum = groupBills.reduce((s, b) => s + (Number(b.amount) || 0), 0);
@@ -676,13 +737,18 @@ function renderDateFolders(container) {
     crumbs.push(`<span class="crumb-sep">/</span><button class="crumb-btn" data-crumb="date" type="button">${escapeHtml(sel.date)}</button>`);
   }
 
+  const treeTitleText = dateMode === 'entered'
+    ? 'Grouped by Entered Date'
+    : (dateMode === 'due' ? 'Grouped by Due Date' : 'Google Drive Hierarchy (Bill Date)');
+
   container.innerHTML = `
     <div class="explorer-layout">
       <aside class="tree-panel">
-        <div class="tree-title">${dateMode === 'entered' ? 'Grouped by Entered Date' : 'Google Drive Hierarchy (Bill Date)'}</div>
+        <div class="tree-title">${treeTitleText}</div>
         <div class="segmented-toggle" role="tablist" aria-label="Group date mode">
-          <button class="segmented-btn ${dateMode === 'bill' ? 'active' : ''}" data-folder-mode="bill" type="button">🧾 Bill Date</button>
-          <button class="segmented-btn ${dateMode === 'entered' ? 'active' : ''}" data-folder-mode="entered" type="button">📥 Entered Date</button>
+          <button class="segmented-btn ${dateMode === 'bill' ? 'active' : ''}" data-folder-mode="bill" type="button">🧾 Bill</button>
+          <button class="segmented-btn ${dateMode === 'due' ? 'active' : ''}" data-folder-mode="due" type="button">⏰ Due</button>
+          <button class="segmented-btn ${dateMode === 'entered' ? 'active' : ''}" data-folder-mode="entered" type="button">📥 Entered</button>
         </div>
         ${treeHtml}
       </aside>
@@ -781,8 +847,19 @@ function renderDateFolders(container) {
 function getFilteredBills() {
   const f = state.filters;
   const q = f.query.trim().toLowerCase();
+  const todayStr = getTodayISO();
+
   let list = storage.bills.filter(b => {
-    const basisDate = f.dateBasis === 'entered' ? getBillEnteredDate(b) : (b.date || '');
+    if (f.dateBasis === 'overdue') {
+      if (!b.dueDate || b.dueDate >= todayStr) return false;
+    } else if (f.dateBasis === 'due' && f.month === 'all' && !b.dueDate) {
+      return false;
+    }
+
+    const basisDate = f.dateBasis === 'entered'
+      ? getBillEnteredDate(b)
+      : ((f.dateBasis === 'due' || f.dateBasis === 'overdue') ? (b.dueDate || '') : (b.date || ''));
+
     if (f.category !== 'all' && b.category !== f.category) return false;
     if (f.month !== 'all' && !basisDate.startsWith(f.month)) return false;
     if (f.exactDate && basisDate !== f.exactDate) return false;
@@ -791,6 +868,7 @@ function getFilteredBills() {
         b.vendor,
         b.notes,
         b.date,
+        b.dueDate || '',
         getBillEnteredDate(b),
         b.folderPath,
         getCategoryMeta(b.category).label,
@@ -804,6 +882,18 @@ function getFilteredBills() {
   list = [...list].sort((a, b) => {
     switch (f.sort) {
       case 'date-asc': return (a.date || '').localeCompare(b.date || '');
+      case 'due-asc': {
+        if (!a.dueDate && !b.dueDate) return (b.date || '').localeCompare(a.date || '');
+        if (!a.dueDate) return 1;
+        if (!b.dueDate) return -1;
+        return a.dueDate.localeCompare(b.dueDate);
+      }
+      case 'due-desc': {
+        if (!a.dueDate && !b.dueDate) return (b.date || '').localeCompare(a.date || '');
+        if (!a.dueDate) return 1;
+        if (!b.dueDate) return -1;
+        return b.dueDate.localeCompare(a.dueDate);
+      }
       case 'entered-desc': return getBillEnteredDate(b).localeCompare(getBillEnteredDate(a)) || (b.createdAt || '').localeCompare(a.createdAt || '');
       case 'entered-asc': return getBillEnteredDate(a).localeCompare(getBillEnteredDate(b));
       case 'amount-desc': return (Number(b.amount) || 0) - (Number(a.amount) || 0);
@@ -815,10 +905,11 @@ function getFilteredBills() {
 }
 
 function exportBillsToCsv(bills) {
-  const headers = ['Bill Date', 'Entered Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
+  const headers = ['Bill Date', 'Due Date', 'Entered Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const rows = bills.map(b => [
     b.date,
+    b.dueDate || '',
     getBillEnteredDate(b),
     b.vendor,
     Number(b.amount || 0).toFixed(2),
@@ -848,7 +939,12 @@ function renderAllBills(container) {
 
   const monthSet = new Set(
     storage.bills
-      .map(b => ((f.dateBasis === 'entered' ? getBillEnteredDate(b) : b.date) || '').slice(0, 7))
+      .map(b => {
+        const d = f.dateBasis === 'entered'
+          ? getBillEnteredDate(b)
+          : ((f.dateBasis === 'due' || f.dateBasis === 'overdue') ? (b.dueDate || '') : b.date);
+        return (d || '').slice(0, 7);
+      })
       .filter(x => x.length === 7)
   );
   const monthOpts = Array.from(monthSet).sort((a, b) => b.localeCompare(a));
@@ -860,7 +956,9 @@ function renderAllBills(container) {
     <div class="filters-bar">
       <input class="input" type="search" id="billSearchInput" placeholder="Search vendor, notes, bill date, entered date..." value="${escapeHtml(f.query)}" />
       <select class="select" id="billDateBasisFilter" title="Choose which date to filter by">
-        <option value="bill" ${f.dateBasis !== 'entered' ? 'selected' : ''}>🧾 Filter: Bill Date</option>
+        <option value="bill" ${f.dateBasis === 'bill' ? 'selected' : ''}>🧾 Filter: Bill Date</option>
+        <option value="due" ${f.dateBasis === 'due' ? 'selected' : ''}>⏰ Filter: Has Due Date</option>
+        <option value="overdue" ${f.dateBasis === 'overdue' ? 'selected' : ''}>⚠️ Filter: Overdue Only</option>
         <option value="entered" ${f.dateBasis === 'entered' ? 'selected' : ''}>📥 Filter: Entered Date</option>
       </select>
       <select class="select" id="billMonthFilter">
@@ -878,6 +976,8 @@ function renderAllBills(container) {
       <select class="select" id="billSortFilter">
         <option value="date-desc" ${f.sort === 'date-desc' ? 'selected' : ''}>Bill Date: Newest</option>
         <option value="date-asc" ${f.sort === 'date-asc' ? 'selected' : ''}>Bill Date: Oldest</option>
+        <option value="due-asc" ${f.sort === 'due-asc' ? 'selected' : ''}>Due Date: Soonest First</option>
+        <option value="due-desc" ${f.sort === 'due-desc' ? 'selected' : ''}>Due Date: Latest First</option>
         <option value="entered-desc" ${f.sort === 'entered-desc' ? 'selected' : ''}>Entered Date: Newest</option>
         <option value="entered-asc" ${f.sort === 'entered-asc' ? 'selected' : ''}>Entered Date: Oldest</option>
         <option value="amount-desc" ${f.sort === 'amount-desc' ? 'selected' : ''}>Amount: High → Low</option>
@@ -1251,6 +1351,7 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
 
     const vendorEl = document.getElementById('billVendorInput');
     const dateEl = document.getElementById('billDateInput');
+    const dueDateEl = document.getElementById('billDueDateInput');
     const amtEl = document.getElementById('billAmountInput');
     const curEl = document.getElementById('billCurrencyInput');
     const catEl = document.getElementById('billCategoryInput');
@@ -1259,6 +1360,9 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
     if (detected.date && (overwriteAll || !dateEl.value)) {
       dateEl.value = detected.date;
       updateDrivePathPreview();
+    }
+    if (dueDateEl && (overwriteAll || !dueDateEl.value)) {
+      dueDateEl.value = detected.dueDate || '';
     }
     if (detected.vendor && (overwriteAll || !vendorEl.value.trim())) {
       vendorEl.value = detected.vendor;
@@ -1380,6 +1484,7 @@ function openBillFormModal(bill = null, defaultDate = null) {
   document.getElementById('submitBillBtn').textContent = bill ? 'Update in Drive' : 'Upload to Google Drive';
   document.getElementById('billIdInput').value = bill?.id || '';
   document.getElementById('billDateInput').value = bill?.date || defaultDate || getTodayISO();
+  document.getElementById('billDueDateInput').value = bill?.dueDate || '';
   document.getElementById('billEnteredDateInput').value = bill ? getBillEnteredDate(bill) : getTodayISO();
   document.getElementById('billCategoryInput').value = bill?.category || 'groceries';
   document.getElementById('billVendorInput').value = bill?.vendor || '';
@@ -1417,6 +1522,7 @@ async function handleBillFormSubmit(e) {
   const billInput = {
     id: document.getElementById('billIdInput').value || undefined,
     date: document.getElementById('billDateInput').value,
+    dueDate: document.getElementById('billDueDateInput').value || '',
     enteredDate: document.getElementById('billEnteredDateInput').value || getTodayISO(),
     category: document.getElementById('billCategoryInput').value,
     vendor: document.getElementById('billVendorInput').value.trim(),
@@ -1471,8 +1577,9 @@ async function openBillDetailModal(bill) {
   const footer = document.getElementById('billDetailFooter');
   const files = bill.files || [];
 
+  const dueInfo = getDueStatusInfo(bill.dueDate);
   body.innerHTML = `
-    <div class="detail-meta-grid">
+    <div class="detail-meta-grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));">
       <div class="detail-stat">
         <div class="detail-stat-label">Amount</div>
         <div class="detail-stat-val tabular" style="color:var(--primary-text);font-size:17px;">${escapeHtml(formatMoney(bill.amount, bill.currency || state.settings.currency))}</div>
@@ -1480,6 +1587,10 @@ async function openBillDetailModal(bill) {
       <div class="detail-stat">
         <div class="detail-stat-label">🧾 Bill Date (On Bill)</div>
         <div class="detail-stat-val">${escapeHtml(formatReadableDate(bill.date))}</div>
+      </div>
+      <div class="detail-stat">
+        <div class="detail-stat-label">⏰ Due Date</div>
+        <div class="detail-stat-val">${dueInfo ? `${dueInfo.icon} ${escapeHtml(dueInfo.formatted)}` : '<span style="color:var(--text-muted);font-weight:500;">None</span>'}</div>
       </div>
       <div class="detail-stat">
         <div class="detail-stat-label">📥 Entered Date (In App)</div>

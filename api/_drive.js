@@ -231,6 +231,7 @@ export async function loadBillsIndex(token, rootFolderName = 'Bills') {
   const bills = (Array.isArray(parsed?.bills) ? parsed.bills : [])
     .map(b => ({
       ...b,
+      dueDate: b.dueDate || '',
       enteredDate: b.enteredDate || (b.createdAt ? String(b.createdAt).slice(0, 10) : b.date),
       folderPath: b.folderPath || getDateFolderSegments(b.date, rootFolderName).pathString
     }))
@@ -354,12 +355,14 @@ export async function rebuildIndexFromDrive(token, rootFolderName = 'Bills') {
     const p = f.appProperties || {};
     const billId = p.billId || f.id;
     const date = p.billDate || (f.createdTime || '').slice(0, 10);
+    const dueDate = p.dueDate || '';
     const enteredDate = p.enteredDate || (f.createdTime || '').slice(0, 10) || date;
     const seg = getDateFolderSegments(date, rootFolderName);
     if (!map.has(billId)) {
       map.set(billId, {
         id: billId,
         date,
+        dueDate,
         enteredDate,
         vendor: p.billVendor || f.name,
         amount: Number(p.billAmount) || 0,
