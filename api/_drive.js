@@ -5,6 +5,7 @@ const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const INDEX_FILENAME = 'bills-index.json';
 const AI_CONFIG_FILENAME = 'billvault-ai-config.json';
+const PUSH_CONFIG_FILENAME = 'billvault-push-config.json';
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -232,6 +233,8 @@ export async function loadBillsIndex(token, rootFolderName = 'Bills') {
     .map(b => ({
       ...b,
       dueDate: b.dueDate || '',
+      paid: Boolean(b.paid),
+      paidAt: b.paidAt || null,
       enteredDate: b.enteredDate || (b.createdAt ? String(b.createdAt).slice(0, 10) : b.date),
       folderPath: b.folderPath || getDateFolderSegments(b.date, rootFolderName).pathString
     }))
@@ -499,4 +502,81 @@ export async function resolveGeminiConfig(getTokenFn = null, rootFolderName = 'B
     verifiedModel: driveConf?.verifiedModel || null,
     precisionMode: driveConf?.precisionMode || 'high'
   };
+}
+
+export async function loadPushConfig(token, rootFolderName = 'Bills') {
+  const rootId = await ensureFolder(token, rootFolderName, 'root');
+  const q = `name='${PUSH_CONFIG_FILENAME}' and '${escapeQuery(rootId)}' in parents and trashed=false`;
+  const searchRes = await driveFetch(
+    token,
+    `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=5`
+  );
+  if (!searchRes.ok) return null;
+  const data = await searchRes.json();
+  if (!data.files || data.files.length === 0) return null;
+
+  const fileId = data.files[0].id;
+  const dlRes = await driveFetch(token, `${DRIVE_API}/files/${fileId}?alt=media`);
+  if (!dlRes.ok) return null;
+  const parsed = await dlRes.json();
+  return { ...parsed, _fileId: fileId };
+}
+
+export async function savePushConfig(token, configObj, rootFolderName = 'Bills', existingFileId = null) {
+  const rootId = await ensureFolder(token, rootFolderName, 'root');
+  let fileId = existingFileId || configObj._fileId || null;
+  if (!fileId) {
+    const existing = await loadPushConfig(token, rootFolderName);
+    if (existing?._fileId) fileId = existing._fileId;
+  }
+
+  const cleanObj = { ...configObj };
+  delete cleanObj._fileId;
+  cleanObj.updatedAt = new Date().toISOString();
+  const payload = JSON.stringify(cleanObj, null, 2);
+
+  if (fileId) {
+    const res = await driveFetch(
+      token,
+      `${DRIVE_UPLOAD_API}/files/${fileId}?uploadType=media&fields=id`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload
+      }
+    );
+    if (res.ok) return fileId;
+  }
+
+  const boundary = 'billvault_push_' + Date.now().toString(36);
+  const metadata = {
+    name: PUSH_CONFIG_FILENAME,
+    mimeType: 'application/json',
+    parents: [rootId],
+    appProperties: { billVaultPushConfig: 'true' }
+  };
+  const multipartBody =
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${JSON.stringify(metadata)}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+    `${payload}\r\n` +
+    `--${boundary}--`;
+
+  const res = await driveFetch(
+    token,
+    `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+      body: multipartBody
+    }
+  );
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Failed to save push config to Google Drive: ${txt}`);
+  }
+  const created = await res.json();
+  return created.id;
 }

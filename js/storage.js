@@ -303,4 +303,88 @@ export class StorageManager {
     this.aiPrecisionMode = data.precisionMode || precisionMode;
     return data;
   }
+
+  async toggleBillPaid(billId, paid = true) {
+    const existing = this.bills.find(b => b.id === billId);
+    if (!existing) throw new Error('Bill not found.');
+    return await this.saveBill({ ...existing, paid: Boolean(paid) }, [], []);
+  }
+
+  async getPushServerStatus() {
+    const res = await fetch('/api/push-config', { headers: this._headers() });
+    if (!res.ok) return { configured: false, subscriberCount: 0 };
+    return await res.json();
+  }
+
+  async subscribeDeviceToPush(deviceLabel = '') {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+      throw new Error('Push notifications are not supported in this browser. On iPhone/iPad, use Add to Home Screen first.');
+    }
+
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') {
+      throw new Error('Notification permission was blocked. Please allow notifications in browser site settings.');
+    }
+
+    const status = await this.getPushServerStatus();
+    if (!status.publicKey) {
+      throw new Error('Could not load push notification server key.');
+    }
+
+    const reg = await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (!sub) {
+      const appServerKey = urlBase64ToUint8Array(status.publicKey);
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: appServerKey
+      });
+    }
+
+    const res = await fetch('/api/push-config', {
+      method: 'POST',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'subscribe',
+        subscription: sub.toJSON(),
+        deviceLabel: deviceLabel || navigator.userAgent.slice(0, 64)
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to register push notifications.');
+    return { subscription: sub, subscriberCount: data.subscriberCount || 1 };
+  }
+
+  async sendTestPush() {
+    let subJson = null;
+    if ('serviceWorker' in navigator && 'PushManager' in window) {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        const sub = await reg.pushManager.getSubscription();
+        if (sub) subJson = sub.toJSON();
+      } catch {}
+    }
+    const res = await fetch('/api/push-config', {
+      method: 'POST',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'test',
+        subscription: subJson
+      })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Test notification failed.');
+    return data;
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = atob(base64);
+  const outputArray = new Uint8Array(rawData.length);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
 }

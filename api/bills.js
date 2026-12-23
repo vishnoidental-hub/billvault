@@ -106,11 +106,15 @@ export async function POST(request) {
     const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(billInput.dueDate || '')
       ? billInput.dueDate
       : '';
+    const isPaid = billInput.paid !== undefined ? Boolean(billInput.paid) : Boolean(existingBill?.paid);
+    const paidAt = isPaid ? (existingBill?.paidAt || billInput.paidAt || now) : null;
 
     const billRecord = {
       id,
       date: billInput.date,
       dueDate,
+      paid: isPaid,
+      paidAt,
       enteredDate,
       vendor: String(billInput.vendor).trim(),
       amount: Number(billInput.amount) || 0,

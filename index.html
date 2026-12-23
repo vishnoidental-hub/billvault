@@ -81,8 +81,11 @@
         </div>
       </header>
 
-      <main class="content-wrap" id="viewContainer">
-        <!-- Active view rendered here -->
+      <main class="content-wrap">
+        <div id="globalAlertContainer"></div>
+        <div id="viewContainer">
+          <!-- Active view rendered here -->
+        </div>
       </main>
     </div>
   </div>
@@ -182,6 +185,13 @@
           </div>
 
           <div class="form-field full">
+            <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:13px;font-weight:600;color:var(--text-secondary);">
+              <input type="checkbox" id="billPaidInput" style="width:16px;height:16px;accent-color:var(--primary);" />
+              <span>✅ Mark this bill as already Paid (stops due-date alerts)</span>
+            </label>
+          </div>
+
+          <div class="form-field full">
             <div class="drive-path-preview" id="drivePathPreview">
               <span>📁</span>
               <span id="drivePathText">Drive Folder (by Bill Date): Bills/2026/12-December/2026-12-22/</span>
@@ -239,6 +249,23 @@
       </div>
       <div class="modal-footer" id="billDetailFooter">
         <!-- Populated dynamically -->
+      </div>
+    </div>
+  </div>
+
+  <!-- Urgent Due-Today / Overdue Takeover Modal -->
+  <div class="modal-backdrop" id="urgentDueModal" role="alertdialog" aria-modal="true" aria-labelledby="urgentModalTitle">
+    <div class="modal" style="border:2.5px solid #dc2626;">
+      <div class="modal-header" style="background:#dc2626;color:#ffffff;border-bottom:none;">
+        <h2 class="modal-title" id="urgentModalTitle" style="display:flex;align-items:center;gap:9px;color:#ffffff;">
+          <span>🚨</span>
+          <span>URGENT BILL PAYMENT DUE!</span>
+        </h2>
+        <button class="icon-btn" id="closeUrgentModalBtn" type="button" aria-label="Close" style="background:rgba(255,255,255,0.18);border-color:transparent;color:#ffffff;">✕</button>
+      </div>
+      <div class="modal-body" id="urgentModalBody"></div>
+      <div class="modal-footer">
+        <button class="btn" id="snoozeUrgentModalBtn" type="button">Remind Me Next Hour</button>
       </div>
     </div>
   </div>

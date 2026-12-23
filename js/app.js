@@ -39,7 +39,9 @@ const state = {
   pendingNewFiles: [],
   removedExistingFileIds: [],
   activePreviewUrls: [],
-  deferredInstallPrompt: null
+  deferredInstallPrompt: null,
+  pushSubscribed: false,
+  pushSubscriberCount: 0
 };
 
 const storage = new StorageManager(state.settings);
@@ -112,7 +114,16 @@ function getBillEnteredDate(bill) {
   return bill.enteredDate || (bill.createdAt ? String(bill.createdAt).slice(0, 10) : bill.date);
 }
 
-function getDueStatusInfo(dueDateStr) {
+function getDueStatusInfo(dueDateStr, isPaid = false) {
+  if (isPaid) {
+    return {
+      cls: 'paid',
+      icon: '✅',
+      sub: 'Paid',
+      diffDays: null,
+      formatted: dueDateStr ? formatReadableDate(dueDateStr) : 'Paid'
+    };
+  }
   if (!dueDateStr) return null;
   const todayStr = getTodayISO();
   const [ty, tm, td] = todayStr.split('-').map(Number);
@@ -125,24 +136,27 @@ function getDueStatusInfo(dueDateStr) {
   if (diffDays < 0) {
     return {
       cls: 'overdue',
-      icon: '⚠️',
-      sub: `${Math.abs(diffDays)}d overdue`,
+      icon: '🚨',
+      sub: `${Math.abs(diffDays)}d OVERDUE`,
+      diffDays,
       formatted: formatReadableDate(dueDateStr)
     };
   }
   if (diffDays === 0) {
     return {
-      cls: 'soon',
-      icon: '⏰',
-      sub: 'Due today',
+      cls: 'overdue',
+      icon: '🚨',
+      sub: 'DUE TODAY!',
+      diffDays: 0,
       formatted: formatReadableDate(dueDateStr)
     };
   }
-  if (diffDays <= 3) {
+  if (diffDays <= 5) {
     return {
       cls: 'soon',
-      icon: '⏰',
-      sub: `In ${diffDays}d`,
+      icon: '⚠️',
+      sub: diffDays === 1 ? 'Due tomorrow' : `Due in ${diffDays}d`,
+      diffDays,
       formatted: formatReadableDate(dueDateStr)
     };
   }
@@ -150,8 +164,338 @@ function getDueStatusInfo(dueDateStr) {
     cls: 'upcoming',
     icon: '📅',
     sub: '',
+    diffDays,
     formatted: formatReadableDate(dueDateStr)
   };
+}
+
+function getActiveDueAlertBuckets(bills) {
+  const overdue = [];
+  const dueToday = [];
+  const upcoming5Days = [];
+
+  for (const b of bills) {
+    if (!b.dueDate || b.paid) continue;
+    const info = getDueStatusInfo(b.dueDate, false);
+    if (!info || info.diffDays === null) continue;
+    if (info.diffDays < 0) overdue.push({ bill: b, info });
+    else if (info.diffDays === 0) dueToday.push({ bill: b, info });
+    else if (info.diffDays >= 1 && info.diffDays <= 5) upcoming5Days.push({ bill: b, info });
+  }
+
+  overdue.sort((a, b) => a.bill.dueDate.localeCompare(b.bill.dueDate));
+  upcoming5Days.sort((a, b) => a.bill.dueDate.localeCompare(b.bill.dueDate));
+  return { overdue, dueToday, upcoming5Days };
+}
+
+/**
+ * Synthesizes an attention-grabbing Web Audio chime for urgent due/upcoming alerts
+ */
+function playUrgentAlertChime(isCritical = true) {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const notes = isCritical ? [880, 1174.66, 880, 1318.51] : [659.25, 880];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = isCritical ? 'triangle' : 'sine';
+      osc.frequency.value = freq;
+      const start = ctx.currentTime + idx * 0.14;
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(0.22, start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + 0.13);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.14);
+    });
+  } catch {
+    // Browser may block audio before first user gesture
+  }
+}
+
+async function refreshLocalPushStatus() {
+  try {
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      state.pushSubscribed = false;
+      return;
+    }
+    const reg = await navigator.serviceWorker.ready;
+    const sub = await reg.pushManager.getSubscription();
+    state.pushSubscribed = Boolean(sub && Notification.permission === 'granted');
+  } catch {
+    state.pushSubscribed = false;
+  }
+}
+
+async function handleQuickMarkPaid(billId, paid = true) {
+  try {
+    const updated = await storage.toggleBillPaid(billId, paid);
+    updateChrome();
+    renderGlobalAlertCenter();
+    renderCurrentView();
+    if (document.getElementById('urgentDueModal')?.classList.contains('open')) {
+      renderUrgentDueModalIfNeeded(false, true);
+    }
+    showToast(paid ? `✅ Marked "${updated.vendor}" as Paid!` : `Marked "${updated.vendor}" as Unpaid.`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Could not update payment status.', 'error');
+  }
+}
+
+function renderGlobalAlertCenter() {
+  const container = document.getElementById('globalAlertContainer');
+  if (!container) return;
+
+  if (state.loading || !storage.isDriveConnected() || state.view === 'settings') {
+    container.innerHTML = '';
+    return;
+  }
+
+  const currency = state.settings.currency || 'INR';
+  const { overdue, dueToday, upcoming5Days } = getActiveDueAlertBuckets(storage.bills);
+  const criticalItems = [...dueToday, ...overdue];
+
+  const blocks = [];
+
+  if ('Notification' in window && !state.pushSubscribed) {
+    blocks.push(`
+      <div class="push-optin-bar">
+        <div style="font-size:13px;line-height:1.45;">
+          <strong>🔔 Turn On Aggressive Due-Bill Notifications on This Device</strong>
+          <span style="display:block;font-size:12px;opacity:0.9;">Get 12:00 PM alerts 5 days before due date + hourly alerts from 10 AM to EOD on due day (even when closed).</span>
+        </div>
+        <button class="btn btn-sm btn-primary" id="bannerEnablePushBtn" type="button">🔔 Enable Notifications</button>
+      </div>
+    `);
+  }
+
+  if (criticalItems.length > 0) {
+    const critTotal = criticalItems.reduce((s, x) => s + (Number(x.bill.amount) || 0), 0);
+    const headerTitle = dueToday.length > 0 && overdue.length > 0
+      ? `${dueToday.length} DUE TODAY & ${overdue.length} OVERDUE`
+      : (dueToday.length > 0
+          ? `${dueToday.length} BILL${dueToday.length > 1 ? 'S' : ''} DUE TODAY — PAY IMMEDIATELY!`
+          : `${overdue.length} OVERDUE UNPAID BILL${overdue.length > 1 ? 'S' : ''}!`);
+
+    blocks.push(`
+      <div class="aggressive-alert critical">
+        <div class="aggressive-alert-header">
+          <div class="aggressive-alert-title">
+            <span class="siren-dot"></span>
+            <span>🚨 URGENT: ${escapeHtml(headerTitle)}</span>
+          </div>
+          <div class="tabular" style="font-size:14.5px;font-weight:800;color:var(--danger);">
+            Total Due Now: ${escapeHtml(formatMoney(critTotal, currency))}
+          </div>
+        </div>
+        <div class="alert-bill-items">
+          ${criticalItems.map(({ bill, info }) => `
+            <div class="alert-bill-item">
+              <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0;">
+                <span class="urgent-tag red">${escapeHtml(info.sub)}</span>
+                <strong style="font-size:14px;">${escapeHtml(bill.vendor)}</strong>
+                <span style="font-size:12px;color:var(--text-muted);">Due: ${escapeHtml(info.formatted)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong class="tabular" style="font-size:14.5px;color:var(--danger);">${escapeHtml(formatMoney(bill.amount, bill.currency || currency))}</strong>
+                <button class="btn btn-sm" data-alert-view="${escapeHtml(bill.id)}" type="button">View</button>
+                <button class="btn btn-sm btn-primary" data-alert-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `);
+  }
+
+  if (upcoming5Days.length > 0) {
+    const upTotal = upcoming5Days.reduce((s, x) => s + (Number(x.bill.amount) || 0), 0);
+    blocks.push(`
+      <div class="aggressive-alert warning">
+        <div class="aggressive-alert-header">
+          <div class="aggressive-alert-title">
+            <span>⚠️ ${upcoming5Days.length} UPCOMING BILL${upcoming5Days.length > 1 ? 'S' : ''} DUE WITHIN 5 DAYS</span>
+          </div>
+          <div class="tabular" style="font-size:14px;font-weight:800;color:var(--warn);">
+            5-Day Total: ${escapeHtml(formatMoney(upTotal, currency))}
+          </div>
+        </div>
+        <div class="alert-bill-items">
+          ${upcoming5Days.map(({ bill, info }) => `
+            <div class="alert-bill-item">
+              <div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;min-width:0;">
+                <span class="urgent-tag amber">${escapeHtml(info.sub)}</span>
+                <strong style="font-size:13.5px;">${escapeHtml(bill.vendor)}</strong>
+                <span style="font-size:12px;color:var(--text-muted);">Due: ${escapeHtml(info.formatted)}</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <strong class="tabular" style="font-size:14px;">${escapeHtml(formatMoney(bill.amount, bill.currency || currency))}</strong>
+                <button class="btn btn-sm" data-alert-view="${escapeHtml(bill.id)}" type="button">View</button>
+                <button class="btn btn-sm" data-alert-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `);
+  }
+
+  container.innerHTML = blocks.length > 0 ? `<div class="alert-stack">${blocks.join('')}</div>` : '';
+
+  container.querySelector('#bannerEnablePushBtn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Enabling...';
+    try {
+      const res = await storage.subscribeDeviceToPush();
+      state.pushSubscribed = true;
+      state.pushSubscriberCount = res.subscriberCount;
+      renderGlobalAlertCenter();
+      showToast('🔔 Push alerts enabled! You will get 12 PM 5-day & hourly due-day notifications.', 'success');
+    } catch (err) {
+      showToast(err.message || 'Could not enable push notifications.', 'error');
+      btn.disabled = false;
+      btn.textContent = '🔔 Enable Notifications';
+    }
+  });
+
+  container.querySelectorAll('[data-alert-view]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const bill = storage.bills.find(b => b.id === btn.getAttribute('data-alert-view'));
+      if (bill) openBillDetailModal(bill);
+    });
+  });
+  container.querySelectorAll('[data-alert-paid]').forEach(btn => {
+    btn.addEventListener('click', () => handleQuickMarkPaid(btn.getAttribute('data-alert-paid'), true));
+  });
+}
+
+function renderUrgentDueModalIfNeeded(playSound = true, refreshOnly = false) {
+  const modal = document.getElementById('urgentDueModal');
+  const body = document.getElementById('urgentModalBody');
+  if (!modal || !body || !storage.isDriveConnected()) return;
+
+  const { overdue, dueToday } = getActiveDueAlertBuckets(storage.bills);
+  const criticalItems = [...dueToday, ...overdue];
+  if (criticalItems.length === 0) {
+    modal.classList.remove('open');
+    return;
+  }
+
+  const currency = state.settings.currency || 'INR';
+  const totalCrit = criticalItems.reduce((s, x) => s + (Number(x.bill.amount) || 0), 0);
+
+  body.innerHTML = `
+    <div style="margin-bottom:14px;font-size:14px;line-height:1.5;color:var(--text-secondary);">
+      You have <strong>${criticalItems.length} unpaid bill${criticalItems.length > 1 ? 's' : ''}</strong> requiring immediate payment totaling
+      <strong class="tabular" style="color:var(--danger);">${escapeHtml(formatMoney(totalCrit, currency))}</strong>.
+      Hourly alerts remain active from <strong>10:00 AM to EOD</strong> until marked Paid:
+    </div>
+    <div class="alert-bill-items">
+      ${criticalItems.map(({ bill, info }) => `
+        <div class="alert-bill-item">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="urgent-tag red">${escapeHtml(info.sub)}</span>
+              <strong>${escapeHtml(bill.vendor)}</strong>
+            </div>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:3px;">
+              Due Date: ${escapeHtml(info.formatted)} · Bill Date: ${escapeHtml(formatReadableDate(bill.date))}
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <strong class="tabular" style="color:var(--danger);">${escapeHtml(formatMoney(bill.amount, bill.currency || currency))}</strong>
+            <button class="btn btn-sm btn-primary" data-modal-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>
+          </div>
+        </div>
+      `).join('')}
+    </div>
+  `;
+
+  body.querySelectorAll('[data-modal-paid]').forEach(btn => {
+    btn.addEventListener('click', () => handleQuickMarkPaid(btn.getAttribute('data-modal-paid'), true));
+  });
+
+  if (!refreshOnly) {
+    modal.classList.add('open');
+    if (playSound) playUrgentAlertChime(true);
+  }
+}
+
+async function fireLocalSwNotification(title, bodyText, tag, urgent = true) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.ready;
+      await reg.showNotification(title, {
+        body: bodyText,
+        icon: './icons/icon-192.png',
+        badge: './icons/icon-192.png',
+        tag,
+        renotify: true,
+        requireInteraction: urgent,
+        vibrate: urgent ? [350, 120, 350, 120, 500] : [200, 100, 200]
+      });
+      return;
+    }
+    new Notification(title, { body: bodyText, icon: './icons/icon-192.png', tag });
+  } catch {}
+}
+
+/**
+ * Enforces exact schedule while app is open:
+ * - Prior to 5 days (1..5 days before due date): 12:00 Noon daily
+ * - On day of due (and overdue): Every hour from 10:00 AM to EOD (22:00)
+ */
+function evaluateScheduledAlerts(isInitialLoad = false) {
+  if (!storage.isDriveConnected() || storage.bills.length === 0) return;
+
+  const now = new Date();
+  const hour = now.getHours();
+  const todayISO = getTodayISO();
+  const hourPad = String(hour).padStart(2, '0');
+  const currency = state.settings.currency || 'INR';
+
+  const { overdue, dueToday, upcoming5Days } = getActiveDueAlertBuckets(storage.bills);
+  const criticalItems = [...dueToday, ...overdue];
+
+  if (criticalItems.length > 0) {
+    const hourlyKey = `billvault_due_slot_${todayISO}-${hourPad}`;
+    const alreadyFiredThisHour = localStorage.getItem(hourlyKey) === '1';
+
+    if (hour >= 10 && hour <= 22 && !alreadyFiredThisHour) {
+      localStorage.setItem(hourlyKey, '1');
+      const totalAmt = criticalItems.reduce((s, x) => s + (Number(x.bill.amount) || 0), 0);
+      const title = dueToday.length > 0
+        ? `🚨 URGENT: ${dueToday.length} Bill${dueToday.length > 1 ? 's' : ''} DUE TODAY (${formatMoney(totalAmt, currency)})!`
+        : `🚨 OVERDUE: ${overdue.length} Unpaid Bill${overdue.length > 1 ? 's' : ''} (${formatMoney(totalAmt, currency)})!`;
+      const lines = criticalItems.slice(0, 3).map(({ bill, info }) =>
+        `• ${bill.vendor}: ${formatMoney(bill.amount, bill.currency || currency)} (${info.sub})`
+      );
+      fireLocalSwNotification(title, lines.join('\n'), `billvault-due-today-${todayISO}-${hourPad}`, true);
+      renderUrgentDueModalIfNeeded(true, false);
+    } else if (isInitialLoad && !alreadyFiredThisHour) {
+      localStorage.setItem(hourlyKey, '1');
+      renderUrgentDueModalIfNeeded(true, false);
+    }
+  }
+
+  if (upcoming5Days.length > 0 && hour === 12) {
+    const noonKey = `billvault_noon5d_slot_${todayISO}-12`;
+    if (localStorage.getItem(noonKey) !== '1') {
+      localStorage.setItem(noonKey, '1');
+      const upTotal = upcoming5Days.reduce((s, x) => s + (Number(x.bill.amount) || 0), 0);
+      const title = `⚠️ ${upcoming5Days.length} Bill${upcoming5Days.length > 1 ? 's' : ''} Due Within 5 Days (${formatMoney(upTotal, currency)})`;
+      const lines = upcoming5Days.slice(0, 3).map(({ bill, info }) =>
+        `• ${bill.vendor}: ${formatMoney(bill.amount, bill.currency || currency)} — ${info.sub} (${bill.dueDate})`
+      );
+      fireLocalSwNotification(title, lines.join('\n'), `billvault-upcoming-${todayISO}-12`, false);
+      playUrgentAlertChime(false);
+    }
+  }
 }
 
 function buildDateTree(bills, rootFolderName, dateMode = 'bill') {
@@ -405,11 +749,17 @@ function renderBillRowHtml(bill) {
   const cat = getCategoryMeta(bill.category);
   const fileCount = (bill.files || []).length;
   const enteredDate = getBillEnteredDate(bill);
-  const dueInfo = getDueStatusInfo(bill.dueDate);
+  const dueInfo = bill.dueDate || bill.paid ? getDueStatusInfo(bill.dueDate, Boolean(bill.paid)) : null;
 
-  const dueColHtml = dueInfo
-    ? `<span class="due-badge ${dueInfo.cls} tabular" title="Due Date">${dueInfo.icon} ${escapeHtml(dueInfo.formatted)}${dueInfo.sub ? ` · ${escapeHtml(dueInfo.sub)}` : ''}</span>`
-    : `<span class="due-none">—</span>`;
+  let dueColHtml = `<span class="due-none">—</span>`;
+  if (dueInfo) {
+    dueColHtml = `
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="due-badge ${dueInfo.cls} tabular" title="Due Date">${dueInfo.icon} ${escapeHtml(dueInfo.formatted)}${dueInfo.sub && dueInfo.formatted !== dueInfo.sub ? ` · ${escapeHtml(dueInfo.sub)}` : ''}</span>
+        ${!bill.paid && bill.dueDate ? `<button class="btn btn-sm" data-row-mark-paid="${escapeHtml(bill.id)}" type="button" style="padding:2px 7px;font-size:11px;" title="Mark as Paid">✓ Paid</button>` : ''}
+      </div>
+    `;
+  }
 
   return `
     <div class="bill-row" data-bill-id="${escapeHtml(bill.id)}" role="button" tabindex="0">
@@ -438,8 +788,16 @@ function renderBillRowHtml(bill) {
 }
 
 function bindBillRowClicks(container) {
+  container.querySelectorAll('[data-row-mark-paid]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      handleQuickMarkPaid(btn.getAttribute('data-row-mark-paid'), true);
+    });
+  });
+
   container.querySelectorAll('.bill-row[data-bill-id]').forEach(row => {
-    const open = () => {
+    const open = (e) => {
+      if (e?.target?.closest('[data-row-mark-paid]')) return;
       const id = row.getAttribute('data-bill-id');
       const bill = storage.bills.find(b => b.id === id);
       if (bill) openBillDetailModal(bill);
@@ -448,7 +806,7 @@ function bindBillRowClicks(container) {
     row.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        open();
+        open(e);
       }
     });
   });
@@ -851,7 +1209,7 @@ function getFilteredBills() {
 
   let list = storage.bills.filter(b => {
     if (f.dateBasis === 'overdue') {
-      if (!b.dueDate || b.dueDate >= todayStr) return false;
+      if (!b.dueDate || b.paid || b.dueDate > todayStr) return false;
     } else if (f.dateBasis === 'due' && f.month === 'all' && !b.dueDate) {
       return false;
     }
@@ -905,11 +1263,12 @@ function getFilteredBills() {
 }
 
 function exportBillsToCsv(bills) {
-  const headers = ['Bill Date', 'Due Date', 'Entered Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
+  const headers = ['Bill Date', 'Due Date', 'Payment Status', 'Entered Date', 'Vendor', 'Amount', 'Currency', 'Category', 'Notes', 'Drive Folder Path', 'Files'];
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const rows = bills.map(b => [
     b.date,
     b.dueDate || '',
+    b.paid ? 'Paid' : (b.dueDate ? 'Unpaid' : ''),
     getBillEnteredDate(b),
     b.vendor,
     Number(b.amount || 0).toFixed(2),
@@ -1174,6 +1533,29 @@ function renderSettings(container) {
             </button>
           </div>
         </section>
+
+        <section class="card" style="margin-top:18px;">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Due-Bill Push Notifications</h2>
+              <div class="card-subtitle">5-Day Advance (12:00 PM) + Due-Day Hourly (10 AM–EOD)</div>
+            </div>
+            <span class="pill-badge ${state.pushSubscribed ? 'drive' : 'local'}">
+              <span class="status-dot ${state.pushSubscribed ? 'drive' : 'local'}"></span>
+              ${state.pushSubscribed ? 'Armed on This Device' : 'Not Enabled Here'}
+            </span>
+          </div>
+          <ul style="font-size:13px;color:var(--text-secondary);line-height:1.6;padding-left:18px;margin:0 0 14px;">
+            <li><strong>5 Days Prior:</strong> Daily notification at <strong>12:00 Noon</strong> for unpaid bills due within 1–5 days.</li>
+            <li><strong>On Due Date (&amp; Overdue):</strong> Aggressive hourly notifications <strong>every hour from 10:00 AM to EOD (10:00 PM)</strong> until marked Paid.</li>
+          </ul>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button class="btn btn-primary" id="settingsEnablePushBtn" type="button">
+              ${state.pushSubscribed ? '🔄 Refresh Push Subscription' : '🔔 Enable Push on This Device'}
+            </button>
+            <button class="btn" id="settingsTestPushBtn" type="button">🔊 Test Push &amp; Alert Chime</button>
+          </div>
+        </section>
       `}
     </div>
   `;
@@ -1251,9 +1633,43 @@ function renderSettings(container) {
     if (outcome === 'accepted') showToast('BillVault installed!', 'success');
     renderSettings(container);
   });
+
+  document.getElementById('settingsEnablePushBtn')?.addEventListener('click', async () => {
+    try {
+      setProgress(true, 'Enabling background due-bill push notifications...');
+      const res = await storage.subscribeDeviceToPush();
+      state.pushSubscribed = true;
+      state.pushSubscriberCount = res.subscriberCount;
+      showToast(`Push notifications armed! (${res.subscriberCount} device(s) subscribed)`, 'success');
+      renderSettings(container);
+    } catch (err) {
+      showToast(err.message || 'Could not enable push notifications.', 'error');
+    } finally {
+      setProgress(false);
+    }
+  });
+
+  document.getElementById('settingsTestPushBtn')?.addEventListener('click', async () => {
+    playUrgentAlertChime(true);
+    try {
+      setProgress(true, 'Sending test push notification...');
+      if (!state.pushSubscribed) {
+        await storage.subscribeDeviceToPush();
+        state.pushSubscribed = true;
+      }
+      const res = await storage.sendTestPush();
+      showToast(`Sent test push alert to ${res.sent || 1} device(s)!`, 'success');
+      renderSettings(container);
+    } catch (err) {
+      showToast(err.message || 'Test notification failed.', 'error');
+    } finally {
+      setProgress(false);
+    }
+  });
 }
 
 function renderCurrentView() {
+  renderGlobalAlertCenter();
   const container = document.getElementById('viewContainer');
   if (!container) return;
   switch (state.view) {
@@ -1486,6 +1902,7 @@ function openBillFormModal(bill = null, defaultDate = null) {
   document.getElementById('billDateInput').value = bill?.date || defaultDate || getTodayISO();
   document.getElementById('billDueDateInput').value = bill?.dueDate || '';
   document.getElementById('billEnteredDateInput').value = bill ? getBillEnteredDate(bill) : getTodayISO();
+  document.getElementById('billPaidInput').checked = Boolean(bill?.paid);
   document.getElementById('billCategoryInput').value = bill?.category || 'groceries';
   document.getElementById('billVendorInput').value = bill?.vendor || '';
   document.getElementById('billAmountInput').value = bill ? bill.amount : '';
@@ -1523,6 +1940,7 @@ async function handleBillFormSubmit(e) {
     id: document.getElementById('billIdInput').value || undefined,
     date: document.getElementById('billDateInput').value,
     dueDate: document.getElementById('billDueDateInput').value || '',
+    paid: document.getElementById('billPaidInput').checked,
     enteredDate: document.getElementById('billEnteredDateInput').value || getTodayISO(),
     category: document.getElementById('billCategoryInput').value,
     vendor: document.getElementById('billVendorInput').value.trim(),
@@ -1577,7 +1995,7 @@ async function openBillDetailModal(bill) {
   const footer = document.getElementById('billDetailFooter');
   const files = bill.files || [];
 
-  const dueInfo = getDueStatusInfo(bill.dueDate);
+  const dueInfo = bill.dueDate || bill.paid ? getDueStatusInfo(bill.dueDate, Boolean(bill.paid)) : null;
   body.innerHTML = `
     <div class="detail-meta-grid" style="grid-template-columns:repeat(auto-fit,minmax(140px,1fr));">
       <div class="detail-stat">
@@ -1630,6 +2048,7 @@ async function openBillDetailModal(bill) {
 
   footer.innerHTML = `
     <button class="btn btn-danger" id="detailDeleteBtn" type="button" style="margin-right:auto;">Delete</button>
+    ${bill.dueDate || bill.paid ? `<button class="btn ${bill.paid ? '' : 'btn-primary'}" id="detailTogglePaidBtn" type="button">${bill.paid ? '↩ Mark Unpaid' : '✅ Mark Paid'}</button>` : ''}
     ${bill.folderId ? `<a class="btn" href="https://drive.google.com/drive/folders/${encodeURIComponent(bill.folderId)}" target="_blank" rel="noopener">Open Date Folder ↗</a>` : ''}
     <button class="btn" id="detailEditBtn" type="button">Edit Bill</button>
     <button class="btn btn-primary" id="detailCloseOkBtn" type="button">Done</button>
@@ -1638,6 +2057,10 @@ async function openBillDetailModal(bill) {
   document.getElementById('billDetailModal').classList.add('open');
 
   document.getElementById('detailCloseOkBtn').addEventListener('click', closeBillDetailModal);
+  document.getElementById('detailTogglePaidBtn')?.addEventListener('click', async () => {
+    closeBillDetailModal();
+    await handleQuickMarkPaid(bill.id, !bill.paid);
+  });
   document.getElementById('detailEditBtn').addEventListener('click', () => {
     closeBillDetailModal();
     openBillFormModal(bill);
@@ -1825,6 +2248,13 @@ function bindGlobalEvents() {
   }
 
   document.getElementById('closeDetailModalBtn')?.addEventListener('click', closeBillDetailModal);
+  document.getElementById('closeUrgentModalBtn')?.addEventListener('click', () => {
+    document.getElementById('urgentDueModal')?.classList.remove('open');
+  });
+  document.getElementById('snoozeUrgentModalBtn')?.addEventListener('click', () => {
+    document.getElementById('urgentDueModal')?.classList.remove('open');
+    showToast('Snoozed — hourly alert will remind you again next hour until marked Paid.', 'info');
+  });
 
   document.getElementById('billFormModal')?.addEventListener('click', (e) => {
     if (e.target.id === 'billFormModal') closeBillFormModal();
@@ -1869,8 +2299,16 @@ async function init() {
   state.expandedYears.add(todaySeg.year);
   state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
 
+  await refreshLocalPushStatus();
+
   updateChrome();
   renderCurrentView();
+  evaluateScheduledAlerts(true);
+
+  // Foreground exact-minute scheduler check (checks every 45s for 12:00 PM 5-day & 10 AM-EOD hourly alerts)
+  setInterval(() => {
+    evaluateScheduledAlerts(false);
+  }, 45000);
 }
 
 init();

@@ -1,5 +1,5 @@
-// BillVault Service Worker — Offline App Shell Cache (never caches /api/*)
-const CACHE_NAME = 'billvault-shell-v7';
+// BillVault Service Worker — Offline App Shell + Aggressive Background Web Push Notifications
+const CACHE_NAME = 'billvault-shell-v8';
 const APP_SHELL = [
   './',
   './index.html',
@@ -47,5 +47,61 @@ self.addEventListener('fetch', (event) => {
         return networkRes;
       })
       .catch(() => caches.match(event.request))
+  );
+});
+
+// Background Web Push Notification Listener (fires even when app/browser is closed!)
+self.addEventListener('push', (event) => {
+  let payload = {
+    title: '🚨 BillVault Due Alert',
+    body: 'You have upcoming or due bills requiring payment.',
+    tag: 'billvault-due-alert',
+    urgent: true,
+    url: '/?alert=due'
+  };
+
+  if (event.data) {
+    try {
+      payload = { ...payload, ...event.data.json() };
+    } catch {
+      payload.body = event.data.text() || payload.body;
+    }
+  }
+
+  const options = {
+    body: payload.body,
+    icon: './icons/icon-192.png',
+    badge: './icons/icon-192.png',
+    tag: payload.tag || 'billvault-due-alert',
+    renotify: true,
+    requireInteraction: Boolean(payload.urgent),
+    vibrate: payload.urgent ? [350, 120, 350, 120, 500] : [200, 100, 200],
+    data: {
+      url: payload.url || '/?alert=due'
+    },
+    actions: [
+      { action: 'open', title: 'Open Due Bills' }
+    ]
+  };
+
+  event.waitUntil(self.registration.showNotification(payload.title, options));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = new URL(event.notification.data?.url || '/', self.location.origin).href;
+
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
+      for (const client of windowClients) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          client.navigate(targetUrl).catch(() => {});
+          return client.focus();
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+    })
   );
 });
