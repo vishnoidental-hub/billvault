@@ -1,5 +1,5 @@
-// BillVault Service Worker — Offline App Shell + Aggressive Background Web Push Notifications
-const CACHE_NAME = 'billvault-shell-v9';
+// BillVault Service Worker — Instant Stale-While-Revalidate App Shell + Background Web Push
+const CACHE_NAME = 'billvault-shell-v10';
 const APP_SHELL = [
   './',
   './index.html',
@@ -31,6 +31,7 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+// Stale-While-Revalidate for app shell assets: 0ms instant boot from cache + silent background update
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
@@ -38,15 +39,25 @@ self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
 
   event.respondWith(
-    fetch(event.request)
-      .then((networkRes) => {
-        if (networkRes && networkRes.status === 200) {
-          const copy = networkRes.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
-        }
-        return networkRes;
-      })
-      .catch(() => caches.match(event.request))
+    caches.open(CACHE_NAME).then(async (cache) => {
+      const cached = await cache.match(event.request);
+      const networkPromise = fetch(event.request)
+        .then((networkRes) => {
+          if (networkRes && networkRes.status === 200) {
+            cache.put(event.request, networkRes.clone());
+          }
+          return networkRes;
+        })
+        .catch(() => null);
+
+      if (cached) {
+        event.waitUntil(networkPromise);
+        return cached;
+      }
+
+      const fresh = await networkPromise;
+      return fresh || new Response('Offline', { status: 503, statusText: 'Offline' });
+    })
   );
 });
 

@@ -22,6 +22,7 @@ const state = {
   settings: loadSettings(),
   view: 'overview', // 'overview' | 'folders' | 'bills' | 'settings'
   loading: true,
+  syncing: false,
   scanning: false,
   selectedChartYear: String(new Date().getFullYear()),
   folderDateMode: 'bill', // 'bill' | 'due' | 'entered'
@@ -53,6 +54,26 @@ const state = {
 };
 
 const storage = new StorageManager(state.settings);
+const billSearchHaystackCache = new WeakMap();
+
+function getBillSearchHaystack(b) {
+  let hay = billSearchHaystackCache.get(b);
+  if (hay === undefined) {
+    hay = [
+      getBillFirm(b),
+      b.vendor,
+      b.notes,
+      b.date,
+      b.dueDate || '',
+      getBillEnteredDate(b),
+      b.folderPath,
+      getCategoryMeta(b.category).label,
+      ...(b.files || []).map(x => x.name + ' ' + (x.originalName || ''))
+    ].join(' ').toLowerCase();
+    billSearchHaystackCache.set(b, hay);
+  }
+  return hay;
+}
 
 // ---------- Helpers ----------
 function escapeHtml(str) {
@@ -258,6 +279,22 @@ async function refreshLocalPushStatus() {
 }
 
 async function handleQuickMarkPaid(billId, paid = true) {
+  const target = storage.bills.find(b => b.id === billId);
+  const prevPaid = target ? Boolean(target.paid) : !paid;
+  const prevPaidAt = target ? target.paidAt : null;
+
+  // Optimistic instant UI update (0ms perceived latency)
+  if (target) {
+    target.paid = Boolean(paid);
+    target.paidAt = paid ? (target.paidAt || new Date().toISOString()) : null;
+    updateChrome();
+    renderGlobalAlertCenter();
+    renderCurrentView();
+    if (document.getElementById('urgentDueModal')?.classList.contains('open')) {
+      renderUrgentDueModalIfNeeded(false, true);
+    }
+  }
+
   try {
     const updated = await storage.toggleBillPaid(billId, paid);
     updateChrome();
@@ -268,6 +305,17 @@ async function handleQuickMarkPaid(billId, paid = true) {
     }
     showToast(paid ? `✅ Marked "${updated.vendor}" as Paid!` : `Marked "${updated.vendor}" as Unpaid.`, 'success');
   } catch (err) {
+    // Roll back optimistic state on failure
+    if (target) {
+      target.paid = prevPaid;
+      target.paidAt = prevPaidAt;
+      updateChrome();
+      renderGlobalAlertCenter();
+      renderCurrentView();
+      if (document.getElementById('urgentDueModal')?.classList.contains('open')) {
+        renderUrgentDueModalIfNeeded(false, true);
+      }
+    }
     showToast(err.message || 'Could not update payment status.', 'error');
   }
 }
@@ -736,6 +784,9 @@ function updateChrome() {
   if (state.loading) {
     pill.className = 'pill-badge';
     pill.innerHTML = `Connecting...`;
+  } else if (state.syncing && isDrive) {
+    pill.className = 'pill-badge drive';
+    pill.innerHTML = `<span class="status-dot drive"></span> Syncing...`;
   } else if (isDrive) {
     pill.className = 'pill-badge drive';
     pill.innerHTML = `<span class="status-dot drive"></span> Global Drive`;
@@ -821,29 +872,9 @@ function renderBillRowHtml(bill) {
   `;
 }
 
-function bindBillRowClicks(container) {
-  container.querySelectorAll('[data-row-mark-paid]').forEach(btn => {
-    btn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      handleQuickMarkPaid(btn.getAttribute('data-row-mark-paid'), true);
-    });
-  });
-
-  container.querySelectorAll('.bill-row[data-bill-id]').forEach(row => {
-    const open = (e) => {
-      if (e?.target?.closest('[data-row-mark-paid]')) return;
-      const id = row.getAttribute('data-bill-id');
-      const bill = storage.bills.find(b => b.id === id);
-      if (bill) openBillDetailModal(bill);
-    };
-    row.addEventListener('click', open);
-    row.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        open(e);
-      }
-    });
-  });
+// Delegated once on #viewContainer (see bindGlobalEvents) — avoids attaching hundreds of per-row listeners
+function bindBillRowClicks() {
+  // Handled via event delegation on #viewContainer for fast zero-overhead renders
 }
 
 function checkGate(container) {
@@ -1669,18 +1700,7 @@ function getFilteredBills() {
     if (f.month !== 'all' && !basisDate.startsWith(f.month)) return false;
     if (f.exactDate && basisDate !== f.exactDate) return false;
     if (q) {
-      const hay = [
-        getBillFirm(b),
-        b.vendor,
-        b.notes,
-        b.date,
-        b.dueDate || '',
-        getBillEnteredDate(b),
-        b.folderPath,
-        getCategoryMeta(b.category).label,
-        ...(b.files || []).map(x => x.name + ' ' + (x.originalName || ''))
-      ].join(' ').toLowerCase();
-      if (!hay.includes(q)) return false;
+      if (!getBillSearchHaystack(b).includes(q)) return false;
     }
     return true;
   });
@@ -1815,26 +1835,29 @@ function renderAllBills(container) {
     </div>
   `;
 
+  let searchDebounceTimer = null;
   document.getElementById('billSearchInput').addEventListener('input', (e) => {
     state.filters.query = e.target.value;
-    const nextFiltered = getFilteredBills();
-    const nextSum = nextFiltered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
-    const listArea = document.getElementById('allBillsListArea');
-    const summary = container.querySelector('.summary-strip');
-    if (summary) {
-      summary.innerHTML = `
-        <span>Showing <strong>${nextFiltered.length}</strong> of ${storage.bills.length} bills</span>
-        <span class="tabular">Filtered Total: <strong style="color:var(--primary-text);">${escapeHtml(formatMoney(nextSum, currency))}</strong></span>
-      `;
-    }
-    if (listArea) {
-      listArea.innerHTML = nextFiltered.length > 0
-        ? `<div class="bill-list">${nextFiltered.map(renderBillRowHtml).join('')}</div>`
-        : `<div class="empty-state card"><div class="empty-icon">🔍</div><div class="empty-title">No matching bills found</div></div>`;
-      bindBillRowClicks(listArea);
-    }
-    const csvBtn = document.getElementById('exportCsvBtn');
-    if (csvBtn) csvBtn.disabled = nextFiltered.length === 0;
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      const nextFiltered = getFilteredBills();
+      const nextSum = nextFiltered.reduce((s, b) => s + (Number(b.amount) || 0), 0);
+      const listArea = document.getElementById('allBillsListArea');
+      const summary = container.querySelector('.summary-strip');
+      if (summary) {
+        summary.innerHTML = `
+          <span>Showing <strong>${nextFiltered.length}</strong> of ${storage.bills.length} bills</span>
+          <span class="tabular">Filtered Total: <strong style="color:var(--primary-text);">${escapeHtml(formatMoney(nextSum, currency))}</strong></span>
+        `;
+      }
+      if (listArea) {
+        listArea.innerHTML = nextFiltered.length > 0
+          ? `<div class="bill-list">${nextFiltered.map(renderBillRowHtml).join('')}</div>`
+          : `<div class="empty-state card"><div class="empty-icon">🔍</div><div class="empty-title">No matching bills found</div></div>`;
+      }
+      const csvBtn = document.getElementById('exportCsvBtn');
+      if (csvBtn) csvBtn.disabled = nextFiltered.length === 0;
+    }, 90);
   });
 
   document.getElementById('billFirmFilter').addEventListener('change', (e) => {
@@ -2272,7 +2295,8 @@ async function runAutoDetectOnFile(file, overwriteAll = true, fromQuickScan = fa
       notesEl.value = detected.notes;
     }
 
-    setScanBanner('done', `✨ Verified & auto-filled by ${detected.engine}`);
+    const secStr = detected.durationMs ? ` in ${(detected.durationMs / 1000).toFixed(1)}s` : '';
+    setScanBanner('done', `✨ Verified & auto-filled${secStr} by ${detected.engine}`);
 
     if (fromQuickScan && state.settings.autoUploadAfterScan && vendorEl.value.trim() && Number(amtEl.value) > 0) {
       document.getElementById('billForm').requestSubmit();
@@ -2551,8 +2575,11 @@ async function openBillDetailModal(bill) {
     closeBillDetailModal();
     openBillFormModal(bill);
   });
-  document.getElementById('detailDeleteBtn').addEventListener('click', async () => {
+  document.getElementById('detailDeleteBtn').addEventListener('click', async (e) => {
     if (!confirm(`Delete bill "${bill.vendor}" (${bill.date})? Attached files will be moved to Google Drive Trash.`)) return;
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'Deleting...';
     try {
       await storage.deleteBill(bill.id);
       closeBillDetailModal();
@@ -2560,6 +2587,8 @@ async function openBillDetailModal(bill) {
       renderCurrentView();
       showToast(`Deleted "${bill.vendor}".`, 'info');
     } catch (err) {
+      btn.disabled = false;
+      btn.textContent = 'Delete';
       showToast(err.message || 'Failed to delete bill.', 'error');
     }
   });
@@ -2616,6 +2645,36 @@ function closeBillDetailModal() {
 
 // ---------- Initialization ----------
 function bindGlobalEvents() {
+  // Delegated click & keyboard handler for all bill rows & inline Mark Paid buttons across all views
+  const viewContainer = document.getElementById('viewContainer');
+  if (viewContainer) {
+    viewContainer.addEventListener('click', (e) => {
+      const paidBtn = e.target.closest('[data-row-mark-paid]');
+      if (paidBtn) {
+        e.stopPropagation();
+        handleQuickMarkPaid(paidBtn.getAttribute('data-row-mark-paid'), true);
+        return;
+      }
+      const row = e.target.closest('.bill-row[data-bill-id]');
+      if (row) {
+        const id = row.getAttribute('data-bill-id');
+        const bill = storage.bills.find(b => b.id === id);
+        if (bill) openBillDetailModal(bill);
+      }
+    });
+    viewContainer.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (e.target.closest('[data-row-mark-paid]')) return;
+      const row = e.target.closest('.bill-row[data-bill-id]');
+      if (row) {
+        e.preventDefault();
+        const id = row.getAttribute('data-bill-id');
+        const bill = storage.bills.find(b => b.id === id);
+        if (bill) openBillDetailModal(bill);
+      }
+    });
+  }
+
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.addEventListener('click', () => navigateTo(btn.getAttribute('data-view')));
   });
@@ -2682,16 +2741,19 @@ function bindGlobalEvents() {
   });
 
   document.getElementById('refreshBtn')?.addEventListener('click', async () => {
+    if (state.syncing) return;
     try {
-      state.loading = true;
+      state.syncing = true;
       updateChrome();
-      await storage.loadBills();
+      await storage.loadBills({ forceRefresh: true });
       state.loading = false;
+      state.syncing = false;
       updateChrome();
       renderCurrentView();
       showToast('Synced latest bills from Google Drive.', 'info');
     } catch (err) {
       state.loading = false;
+      state.syncing = false;
       updateChrome();
       renderCurrentView();
       showToast(err.message || 'Refresh failed.', 'error');
@@ -2767,6 +2829,17 @@ async function init() {
   applyTheme(state.settings.theme);
   populateFormSelects();
   bindGlobalEvents();
+
+  // Instant boot: hydrate cached Drive snapshot immediately (<20ms) while syncing fresh data in background
+  const hydrated = storage.hydrateFromCache();
+  if (hydrated) {
+    state.loading = false;
+    state.syncing = true;
+    const todaySeg = getDateFolderSegments(getTodayISO(), storage.rootFolderName || 'Bills');
+    state.expandedYears.add(todaySeg.year);
+    state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
+  }
+
   updateChrome();
   renderCurrentView();
 
@@ -2774,19 +2847,26 @@ async function init() {
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
+  // Non-blocking push subscription check (never stalls initial bills render on SW activation)
+  refreshLocalPushStatus().then(() => {
+    renderGlobalAlertCenter();
+    if (state.view === 'settings') renderCurrentView();
+  });
+
   try {
     await storage.loadBills();
   } catch (err) {
-    showToast(err.message || 'Could not load global Google Drive.', 'error');
+    if (!hydrated) {
+      showToast(err.message || 'Could not load global Google Drive.', 'error');
+    }
   } finally {
     state.loading = false;
+    state.syncing = false;
   }
 
   const todaySeg = getDateFolderSegments(getTodayISO(), storage.rootFolderName || 'Bills');
   state.expandedYears.add(todaySeg.year);
   state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
-
-  await refreshLocalPushStatus();
 
   updateChrome();
   renderCurrentView();

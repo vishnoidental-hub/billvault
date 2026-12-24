@@ -1,6 +1,6 @@
-// BillVault Configuration & Helpers
+// BillVault Configuration & Helpers (with cached Intl formatters for fast list rendering)
 
-export const APP_VERSION = '2.0.0';
+export const APP_VERSION = '2.2.0';
 
 export const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -39,6 +39,15 @@ export const DEFAULT_SETTINGS = {
   autoUploadAfterScan: false
 };
 
+// Fast O(1) lookup maps & cached Intl formatters (avoids re-constructing Intl objects per row)
+const CATEGORY_MAP = new Map(CATEGORIES.map(c => [c.id, c]));
+const CURRENCY_MAP = new Map(CURRENCIES.map(c => [c.code, c]));
+const MONEY_FORMATTERS = new Map();
+const READABLE_DATE_CACHE = new Map();
+const READABLE_DATE_FMT = typeof Intl !== 'undefined'
+  ? new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+  : null;
+
 export function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -69,26 +78,31 @@ export function savePin(pin) {
 }
 
 export function getCategoryMeta(id) {
-  return CATEGORIES.find(c => c.id === id) || CATEGORIES[CATEGORIES.length - 1];
+  return CATEGORY_MAP.get(id) || CATEGORIES[CATEGORIES.length - 1];
 }
 
 export function getCurrencyMeta(code) {
-  return CURRENCIES.find(c => c.code === code) || CURRENCIES[0];
+  return CURRENCY_MAP.get(code) || CURRENCIES[0];
 }
 
 export function formatMoney(amount, currencyCode = 'INR') {
   const num = Number(amount) || 0;
   const meta = getCurrencyMeta(currencyCode);
-  try {
-    return new Intl.NumberFormat(meta.locale, {
-      style: 'currency',
-      currency: meta.code,
-      minimumFractionDigits: 2,
-      maximumFractionDigits: 2
-    }).format(num);
-  } catch {
-    return `${meta.symbol}${num.toFixed(2)}`;
+  let fmt = MONEY_FORMATTERS.get(meta.code);
+  if (fmt === undefined) {
+    try {
+      fmt = new Intl.NumberFormat(meta.locale, {
+        style: 'currency',
+        currency: meta.code,
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+      });
+    } catch {
+      fmt = null;
+    }
+    MONEY_FORMATTERS.set(meta.code, fmt);
   }
+  return fmt ? fmt.format(num) : `${meta.symbol}${num.toFixed(2)}`;
 }
 
 /**
@@ -163,10 +177,18 @@ export function getTodayISO() {
 
 export function formatReadableDate(dateStr) {
   if (!dateStr) return '';
+  const cached = READABLE_DATE_CACHE.get(dateStr);
+  if (cached !== undefined) return cached;
+
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
   if (!match) return dateStr;
   const d = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
-  return d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  const formatted = READABLE_DATE_FMT
+    ? READABLE_DATE_FMT.format(d)
+    : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+  if (READABLE_DATE_CACHE.size > 1500) READABLE_DATE_CACHE.clear();
+  READABLE_DATE_CACHE.set(dateStr, formatted);
+  return formatted;
 }
 
 export function formatFileSize(bytes) {

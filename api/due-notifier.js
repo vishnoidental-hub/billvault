@@ -33,7 +33,7 @@ export const POST = handleSchedule(async (metadata) => {
     const hourlySlot = `${dateISO}-${String(hour).padStart(2, '0')}`;
     const noonSlot = `${dateISO}-12`;
 
-    const { bills } = await loadBillsIndex(token, cfg.rootFolderName);
+    const { bills } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
     const { overdue, dueToday, upcoming5Days } = categorizeDueBills(bills, dateISO);
 
     let configChanged = false;

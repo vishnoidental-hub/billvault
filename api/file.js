@@ -34,7 +34,9 @@ export async function GET(request) {
 
     const headers = new Headers();
     headers.set('Content-Type', driveRes.headers.get('content-type') || mimeHint || 'application/octet-stream');
-    headers.set('Cache-Control', 'private, max-age=300');
+    // Drive file IDs are immutable attachments; allow private browser HTTP cache for instant repeat previews
+    headers.set('Cache-Control', 'private, max-age=31536000, immutable');
+    headers.set('Vary', 'x-billvault-pin');
     const safeName = fileName.replace(/["\r\n]/g, '');
     headers.set('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
 

@@ -1,4 +1,4 @@
-// GET, POST, DELETE /api/bills — Global Google Drive Bills CRUD
+// GET, POST, PATCH, DELETE /api/bills — Fast Global Google Drive Bills CRUD + Single-Call Bootstrap
 import {
   getEnvConfig,
   verifyPin,
@@ -9,15 +9,37 @@ import {
   ensureDateFolderHierarchy,
   moveFileToDateFolder,
   trashFile,
-  normalizeFirmName
+  normalizeFirmName,
+  getDateFolderSegments,
+  resolveGeminiConfig,
+  safeWaitUntil
 } from './_drive.js';
 
 export async function GET(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
-
     const cfg = getEnvConfig();
+    const url = new URL(request.url);
+    const pinProvided = (request.headers.get('x-billvault-pin') || url.searchParams.get('pin') || '').trim();
+    const pinValid = !cfg.appPin || pinProvided === cfg.appPin;
+    const forceRefresh = url.searchParams.get('refresh') === '1';
+
+    if (!pinValid) {
+      return Response.json(
+        {
+          error: 'Passcode required',
+          code: 'PIN_REQUIRED',
+          configured: cfg.isConfigured,
+          hasClientCreds: cfg.hasClientCreds,
+          missing: cfg.missing,
+          rootFolderName: cfg.rootFolderName,
+          pinRequired: true,
+          pinValid: false,
+          bills: []
+        },
+        { status: 401 }
+      );
+    }
+
     if (!cfg.isConfigured) {
       return Response.json(
         {
@@ -25,25 +47,49 @@ export async function GET(request) {
           hasClientCreds: cfg.hasClientCreds,
           missing: cfg.missing,
           rootFolderName: cfg.rootFolderName,
+          pinRequired: Boolean(cfg.appPin),
+          pinValid: true,
+          aiVisionConfigured: false,
+          aiModel: null,
+          aiPrecisionMode: 'high',
           bills: []
         },
-        { status: 503 }
+        { status: 200 }
       );
     }
 
     const token = await getAccessToken();
-    const [{ bills, rootFolderId }, account] = await Promise.all([
-      loadBillsIndex(token, cfg.rootFolderName),
-      fetchDriveAccountInfo(token)
+
+    // Fetch index, account info, and AI config in parallel (all cached on warm hits!)
+    const [{ bills, rootFolderId }, account, aiConf] = await Promise.all([
+      loadBillsIndex(token, cfg.rootFolderName, { bypassCache: forceRefresh }),
+      fetchDriveAccountInfo(token, { bypassCache: forceRefresh }),
+      resolveGeminiConfig(() => Promise.resolve(token), cfg.rootFolderName, { bypassCache: forceRefresh }).catch(() => ({
+        apiKey: '',
+        verifiedModel: null,
+        precisionMode: 'high'
+      }))
     ]);
 
-    return Response.json({
-      configured: true,
-      rootFolderName: cfg.rootFolderName,
-      rootFolderId,
-      account,
-      bills
-    });
+    return Response.json(
+      {
+        configured: true,
+        hasClientCreds: cfg.hasClientCreds,
+        missing: [],
+        pinRequired: Boolean(cfg.appPin),
+        pinValid: true,
+        rootFolderName: cfg.rootFolderName,
+        rootFolderId,
+        account,
+        aiVisionConfigured: Boolean(aiConf?.apiKey),
+        aiModel: aiConf?.verifiedModel || null,
+        aiPrecisionMode: aiConf?.precisionMode || 'high',
+        bills
+      },
+      {
+        headers: { 'Cache-Control': 'no-store' }
+      }
+    );
   } catch (err) {
     console.error('GET /api/bills error:', err);
     return Response.json({ error: err.message || 'Failed to load bills from Google Drive' }, { status: 500 });
@@ -69,38 +115,60 @@ export async function POST(request) {
     }
 
     const token = await getAccessToken();
-    const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName);
+    // Read latest bills-index directly from Drive (using cached token & cached fileId -> 1 fast GET)
+    const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
     const knownFirms = Array.from(new Set(bills.map(b => b.firm).filter(Boolean)));
 
     const id = billInput.id || crypto.randomUUID();
     const now = new Date().toISOString();
     const existingBill = bills.find(b => b.id === id);
     const safeFirm = normalizeFirmName(billInput.firm, knownFirms);
-    const hierarchy = await ensureDateFolderHierarchy(token, billInput.date, cfg.rootFolderName, safeFirm);
+    const seg = getDateFolderSegments(billInput.date, cfg.rootFolderName, safeFirm);
 
-    // Trash removed attachments
-    for (const fid of removedFileIds) {
-      if (fid) await trashFile(token, fid);
+    const firmChanged = Boolean(existingBill && normalizeFirmName(existingBill.firm) !== safeFirm);
+    const dateChanged = Boolean(existingBill && existingBill.date !== billInput.date);
+
+    // Fast path: reuse verified folderId/firmId if path matches or date & firm didn't change
+    let hierarchy = null;
+    if (existingBill && !firmChanged && !dateChanged && existingBill.folderId) {
+      hierarchy = {
+        firmId: existingBill.firmId || billInput.firmId || null,
+        dateId: existingBill.folderId,
+        pathString: existingBill.folderPath || seg.pathString
+      };
+    } else if (billInput.folderId && billInput.folderPath === seg.pathString) {
+      hierarchy = {
+        firmId: billInput.firmId || null,
+        dateId: billInput.folderId,
+        pathString: seg.pathString
+      };
+    } else {
+      hierarchy = await ensureDateFolderHierarchy(token, billInput.date, cfg.rootFolderName, safeFirm);
     }
 
     let finalFiles = (Array.isArray(billInput.files) ? billInput.files : []).filter(
       f => !removedFileIds.includes(f.id) && !removedFileIds.includes(f.driveFileId)
     );
 
-    // If bill date OR billed firm changed, move existing attachments to the new Bills/<Firm>/YYYY/MM/Date folder in Google Drive
-    const firmChanged = existingBill && normalizeFirmName(existingBill.firm) !== safeFirm;
-    const dateChanged = existingBill && existingBill.date !== billInput.date;
+    // Move existing attachments in parallel if bill date or firm changed
     if ((dateChanged || firmChanged) && finalFiles.length > 0) {
-      const movedFiles = [];
-      for (const f of finalFiles) {
-        if (f.driveFileId && f.folderId !== hierarchy.dateId) {
-          const moved = await moveFileToDateFolder(token, f.driveFileId, f.folderId, billInput.date, cfg.rootFolderName, safeFirm);
-          movedFiles.push({ ...f, folderId: moved.folderId, folderPath: moved.folderPath });
-        } else {
-          movedFiles.push({ ...f, folderPath: hierarchy.pathString });
-        }
-      }
-      finalFiles = movedFiles;
+      finalFiles = await Promise.all(
+        finalFiles.map(async (f) => {
+          if (f.driveFileId && f.folderId !== hierarchy.dateId) {
+            const moved = await moveFileToDateFolder(
+              token,
+              f.driveFileId,
+              f.folderId,
+              billInput.date,
+              cfg.rootFolderName,
+              safeFirm,
+              hierarchy
+            );
+            return { ...f, folderId: moved.folderId, folderPath: moved.folderPath };
+          }
+          return { ...f, folderPath: hierarchy.pathString };
+        })
+      );
     }
 
     const todayISO = now.slice(0, 10);
@@ -143,6 +211,12 @@ export async function POST(request) {
 
     await saveBillsIndex(token, nextBills, cfg.rootFolderName, indexFileId);
 
+    // Trash removed attachments in parallel in the background so the user gets an instant response
+    const validRemoved = removedFileIds.filter(Boolean);
+    if (validRemoved.length > 0) {
+      safeWaitUntil(Promise.all(validRemoved.map(fid => trashFile(token, fid))));
+    }
+
     return Response.json({
       bill: billRecord,
       bills: nextBills
@@ -150,6 +224,49 @@ export async function POST(request) {
   } catch (err) {
     console.error('POST /api/bills error:', err);
     return Response.json({ error: err.message || 'Failed to save bill' }, { status: 500 });
+  }
+}
+
+// Fast-path PATCH /api/bills — Instant Mark Paid / Unpaid with ZERO Drive folder lookups
+export async function PATCH(request) {
+  try {
+    const pin = verifyPin(request);
+    if (!pin.ok) return pin.response;
+
+    const cfg = getEnvConfig();
+    if (!cfg.isConfigured) {
+      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
+    }
+
+    const body = await request.json();
+    const id = String(body?.id || '').trim();
+    if (!id) {
+      return Response.json({ error: 'Missing bill id.' }, { status: 400 });
+    }
+
+    const token = await getAccessToken();
+    const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
+    const existing = bills.find(b => b.id === id);
+    if (!existing) {
+      return Response.json({ error: 'Bill not found.' }, { status: 404 });
+    }
+
+    const now = new Date().toISOString();
+    const paid = Boolean(body.paid);
+    const updated = {
+      ...existing,
+      paid,
+      paidAt: paid ? (existing.paidAt || now) : null,
+      updatedAt: now
+    };
+
+    const nextBills = bills.map(b => (b.id === id ? updated : b));
+    await saveBillsIndex(token, nextBills, cfg.rootFolderName, indexFileId);
+
+    return Response.json({ bill: updated, bills: nextBills });
+  } catch (err) {
+    console.error('PATCH /api/bills error:', err);
+    return Response.json({ error: err.message || 'Failed to update payment status' }, { status: 500 });
   }
 }
 
@@ -170,19 +287,17 @@ export async function DELETE(request) {
     }
 
     const token = await getAccessToken();
-    const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName);
+    const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
     const target = bills.find(b => b.id === billId);
-
-    if (target?.files) {
-      for (const f of target.files) {
-        if (f.driveFileId) {
-          await trashFile(token, f.driveFileId);
-        }
-      }
-    }
 
     const nextBills = bills.filter(b => b.id !== billId);
     await saveBillsIndex(token, nextBills, cfg.rootFolderName, indexFileId);
+
+    // Move Drive attachments to Trash concurrently in background so Delete feels instant
+    const fileIdsToTrash = (target?.files || []).map(f => f.driveFileId).filter(Boolean);
+    if (fileIdsToTrash.length > 0) {
+      safeWaitUntil(Promise.all(fileIdsToTrash.map(fid => trashFile(token, fid))));
+    }
 
     return Response.json({ deletedId: billId, bills: nextBills });
   } catch (err) {

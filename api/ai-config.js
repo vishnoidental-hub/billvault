@@ -10,16 +10,26 @@ import {
 } from './_drive.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-const PREFERRED_MODELS = [
+
+const PREFERRED_FLASH_MODELS = [
   'gemini-3.8-flash',
-  'gemini-3.1-pro-preview',
   'gemini-3.6-flash',
-  'gemini-3-flash-preview'
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash'
 ];
 
-async function verifyGeminiKey(apiKey) {
+const PREFERRED_PRO_MODELS = [
+  'gemini-3.1-pro-preview',
+  'gemini-3.1-pro',
+  'gemini-3.8-flash',
+  'gemini-3-flash-preview',
+  'gemini-2.5-flash'
+];
+
+async function verifyGeminiKey(apiKey, precisionMode = 'high') {
   const res = await fetch(`${GEMINI_BASE}/models`, {
-    headers: { 'x-goog-api-key': apiKey }
+    headers: { 'x-goog-api-key': apiKey },
+    signal: AbortSignal.timeout(10000)
   });
   if (!res.ok) {
     let msg = `Invalid Gemini API key (HTTP ${res.status}).`;
@@ -36,12 +46,18 @@ async function verifyGeminiKey(apiKey) {
       .map(m => String(m.name || '').replace(/^models\//, ''))
   );
 
-  let chosen = PREFERRED_MODELS.find(m => available.has(m));
+  const preferred = precisionMode === 'pro' ? PREFERRED_PRO_MODELS : PREFERRED_FLASH_MODELS;
+  let chosen = preferred.find(m => available.has(m));
   if (!chosen) {
-    chosen = Array.from(available).find(m => m.startsWith('gemini-') && !m.includes('tts') && !m.includes('embedding') && !m.includes('image'));
+    const candidates = Array.from(available)
+      .filter(m => m.startsWith('gemini-') && !/tts|embedding|image|audio|live/i.test(m))
+      .sort((a, b) => b.localeCompare(a));
+    chosen = precisionMode === 'pro'
+      ? candidates[0]
+      : (candidates.find(m => m.includes('flash')) || candidates[0]);
   }
   return {
-    verifiedModel: chosen || 'gemini-3.8-flash',
+    verifiedModel: chosen || (precisionMode === 'pro' ? 'gemini-3.1-pro-preview' : 'gemini-3.8-flash'),
     totalModels: available.size
   };
 }
@@ -52,24 +68,21 @@ export async function GET(request) {
     if (!pin.ok) return pin.response;
 
     const envKey = getEnvGeminiKey();
-    if (envKey) {
+    const cfg = getEnvConfig();
+    if (!cfg.isConfigured) {
       return Response.json({
-        configured: true,
-        source: 'vercel_env',
+        configured: Boolean(envKey),
+        source: envKey ? 'vercel_env' : 'none',
         precisionMode: 'high'
       });
     }
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ configured: false, source: 'none' });
-    }
-
     const token = await getAccessToken();
     const saved = await loadServerAiConfig(token, cfg.rootFolderName);
+    const hasKey = Boolean(saved?.geminiApiKey || envKey);
     return Response.json({
-      configured: Boolean(saved?.geminiApiKey),
-      source: saved?.geminiApiKey ? 'drive_global' : 'none',
+      configured: hasKey,
+      source: saved?.geminiApiKey ? 'drive_global' : (envKey ? 'vercel_env' : 'none'),
       verifiedModel: saved?.verifiedModel || null,
       precisionMode: saved?.precisionMode || 'high'
     });
@@ -101,7 +114,7 @@ export async function POST(request) {
       return Response.json({ error: 'Please paste a valid Gemini API key (starts with AIzaSy...).' }, { status: 400 });
     }
 
-    const { verifiedModel } = await verifyGeminiKey(keyToUse);
+    const { verifiedModel } = await verifyGeminiKey(keyToUse, precisionMode);
 
     await saveServerAiConfig(
       token,
@@ -111,7 +124,8 @@ export async function POST(request) {
         precisionMode,
         updatedAt: new Date().toISOString()
       },
-      cfg.rootFolderName
+      cfg.rootFolderName,
+      existing?._fileId || null
     );
 
     return Response.json({
