@@ -2,7 +2,7 @@
   "name": "BillVault — Date-Wise Google Drive Bill Organizer",
   "short_name": "BillVault",
   "description": "Store, organize, and search bills date-wise directly in your Google Drive.",
-  "start_url": "./index.html",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#f8fafc",
   "theme_color": "#0f766e",

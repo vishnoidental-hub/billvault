@@ -1,8 +1,8 @@
 // BillVault Service Worker — Instant Stale-While-Revalidate App Shell + Background Web Push
-const CACHE_NAME = 'billvault-shell-v10';
+// Safely handles Vercel cleanUrls (308 /index.html -> /) so navigation NEVER serves a redirected Response.
+const CACHE_NAME = 'billvault-shell-v11';
 const APP_SHELL = [
   './',
-  './index.html',
   './manifest.json',
   './css/styles.css',
   './js/config.js',
@@ -14,6 +14,18 @@ const APP_SHELL = [
   './icons/icon-192.png',
   './icons/icon-512.png'
 ];
+
+// Ensures a cached Response never carries `redirected: true` (Chrome rejects redirected SW navigation responses with ERR_FAILED)
+async function toCleanResponse(res) {
+  if (!res || !res.redirected) return res;
+  const body = await res.blob();
+  const headers = new Headers(res.headers);
+  return new Response(body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers
+  });
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -38,25 +50,56 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/')) return;
   if (event.request.method !== 'GET') return;
 
+  // Navigation requests (/, /index.html from installed PWAs, /?alert=due): always serve clean non-redirected './' shell
+  if (event.request.mode === 'navigate') {
+    event.respondWith(
+      caches.open(CACHE_NAME).then(async (cache) => {
+        const cachedShell = await cache.match('./');
+        const revalidate = fetch('./', { cache: 'no-cache' })
+          .then(async (netRes) => {
+            if (netRes && netRes.status === 200) {
+              const clean = await toCleanResponse(netRes.clone());
+              await cache.put('./', clean);
+              return netRes;
+            }
+            return null;
+          })
+          .catch(() => null);
+
+        if (cachedShell) {
+          event.waitUntil(revalidate);
+          return toCleanResponse(cachedShell);
+        }
+
+        const fresh = await revalidate;
+        if (fresh) return toCleanResponse(fresh);
+        return new Response('Offline', { status: 503, statusText: 'Offline' });
+      })
+    );
+    return;
+  }
+
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       const cached = await cache.match(event.request);
       const networkPromise = fetch(event.request)
-        .then((networkRes) => {
-          if (networkRes && networkRes.status === 200) {
-            cache.put(event.request, networkRes.clone());
+        .then(async (networkRes) => {
+          if (networkRes && networkRes.status === 200 && !networkRes.redirected) {
+            await cache.put(event.request, networkRes.clone());
           }
           return networkRes;
         })
         .catch(() => null);
 
-      if (cached) {
+      if (cached && !cached.redirected) {
         event.waitUntil(networkPromise);
         return cached;
       }
 
       const fresh = await networkPromise;
-      return fresh || new Response('Offline', { status: 503, statusText: 'Offline' });
+      if (fresh) return toCleanResponse(fresh);
+      if (cached) return toCleanResponse(cached);
+      return new Response('Offline', { status: 503, statusText: 'Offline' });
     })
   );
 });
