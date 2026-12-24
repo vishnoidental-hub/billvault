@@ -1,6 +1,6 @@
 // BillVault Service Worker — Instant Stale-While-Revalidate App Shell + Background Web Push
 // Safely handles Vercel cleanUrls (308 /index.html -> /) so navigation NEVER serves a redirected Response.
-const CACHE_NAME = 'billvault-shell-v11';
+const CACHE_NAME = 'billvault-shell-v12';
 const APP_SHELL = [
   './',
   './manifest.json',

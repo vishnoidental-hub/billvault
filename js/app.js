@@ -11,6 +11,7 @@ import {
   normalizeFirmName,
   getTodayISO,
   formatReadableDate,
+  formatShortDate,
   formatFileSize
 } from './config.js';
 import { StorageManager } from './storage.js';
@@ -771,8 +772,8 @@ function updateChrome() {
 
   const titles = {
     overview: 'Overview',
-    folders: 'Date-Wise Folders',
-    firms: 'Firm Folders (Billed Entity)',
+    folders: 'Date Folders',
+    firms: 'Firm Folders',
     bills: 'All Bills',
     settings: 'Drive & Settings'
   };
@@ -786,13 +787,13 @@ function updateChrome() {
     pill.innerHTML = `Connecting...`;
   } else if (state.syncing && isDrive) {
     pill.className = 'pill-badge drive';
-    pill.innerHTML = `<span class="status-dot drive"></span> Syncing...`;
+    pill.innerHTML = `<span class="status-dot drive"></span><span>Syncing...</span>`;
   } else if (isDrive) {
     pill.className = 'pill-badge drive';
-    pill.innerHTML = `<span class="status-dot drive"></span> Global Drive`;
+    pill.innerHTML = `<span class="status-dot drive"></span><span><span class="pill-prefix">Global </span>Drive</span>`;
   } else {
     pill.className = 'pill-badge local';
-    pill.innerHTML = `<span class="status-dot local"></span> Setup Needed`;
+    pill.innerHTML = `<span class="status-dot local"></span><span>Setup<span class="pill-prefix"> Needed</span></span>`;
   }
 
   const card = document.getElementById('sidebarStorageCard');
@@ -834,39 +835,38 @@ function renderBillRowHtml(bill) {
   const fileCount = (bill.files || []).length;
   const enteredDate = getBillEnteredDate(bill);
   const dueInfo = bill.dueDate || bill.paid ? getDueStatusInfo(bill.dueDate, Boolean(bill.paid)) : null;
+  const shortDueDate = bill.dueDate ? formatShortDate(bill.dueDate) : 'Paid';
 
   let dueColHtml = `<span class="due-none">—</span>`;
   if (dueInfo) {
     dueColHtml = `
-      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-        <span class="due-badge ${dueInfo.cls} tabular" title="Due Date">${dueInfo.icon} ${escapeHtml(dueInfo.formatted)}${dueInfo.sub && dueInfo.formatted !== dueInfo.sub ? ` · ${escapeHtml(dueInfo.sub)}` : ''}</span>
-        ${!bill.paid && bill.dueDate ? `<button class="btn btn-sm" data-row-mark-paid="${escapeHtml(bill.id)}" type="button" style="padding:2px 7px;font-size:11px;" title="Mark as Paid">✓ Paid</button>` : ''}
+      <div class="due-badge-wrap">
+        <span class="due-badge ${dueInfo.cls} tabular" title="Due Date">${dueInfo.icon} ${escapeHtml(shortDueDate)}${dueInfo.sub && shortDueDate !== dueInfo.sub ? ` · ${escapeHtml(dueInfo.sub)}` : ''}</span>
+        ${!bill.paid && bill.dueDate ? `<button class="btn btn-sm row-paid-btn" data-row-mark-paid="${escapeHtml(bill.id)}" type="button" title="Mark as Paid">✓ Paid</button>` : ''}
       </div>
     `;
   }
 
   return `
-    <div class="bill-row" data-bill-id="${escapeHtml(bill.id)}" role="button" tabindex="0">
+    <div class="bill-row ${dueInfo ? 'has-due' : 'no-due'}" data-bill-id="${escapeHtml(bill.id)}" role="button" tabindex="0">
       <div class="bill-cat-icon" style="background:${cat.bg};color:${cat.color};">${cat.icon}</div>
-      <div class="bill-main">
-        <div class="bill-title-row">
-          <span class="bill-vendor">${escapeHtml(bill.vendor)}</span>
-          <span class="firm-badge" title="Billed Firm (Buyer Entity)">🏢 ${escapeHtml(getBillFirm(bill))}</span>
-        </div>
-        <div class="bill-meta">
-          <span title="Bill Date (printed on bill)">🧾 Bill: <strong>${escapeHtml(formatReadableDate(bill.date))}</strong></span>
-          <span title="Entered Date (added to app)">• 📥 Entered: ${escapeHtml(formatReadableDate(enteredDate))}</span>
-          <span>• ${escapeHtml(cat.label)}</span>
-          <span class="bill-folder-chip">📁 ${escapeHtml(bill.folderPath)}</span>
-        </div>
-      </div>
-      <div class="bill-due-col">
-        <div class="bill-col-label">Due Date</div>
-        ${dueColHtml}
+      <div class="bill-head">
+        <div class="bill-vendor">${escapeHtml(bill.vendor)}</div>
+        <div class="bill-firm-wrap"><span class="firm-badge" title="Billed Firm (Buyer Entity)">🏢 ${escapeHtml(getBillFirm(bill))}</span></div>
       </div>
       <div class="bill-right">
         <div class="bill-amount tabular">${escapeHtml(formatMoney(bill.amount, bill.currency || state.settings.currency))}</div>
-        ${fileCount > 0 ? `<div class="bill-files-pill">📎 ${fileCount} file${fileCount > 1 ? 's' : ''}</div>` : `<div style="font-size:11px;color:var(--text-muted);margin-top:4px;">No attachment</div>`}
+        ${fileCount > 0 ? `<div class="bill-files-pill">📎 ${fileCount} file${fileCount > 1 ? 's' : ''}</div>` : `<div class="bill-no-file">No file</div>`}
+      </div>
+      <div class="bill-meta">
+        <span class="meta-chip" title="Bill Date (printed on bill)">🧾 <strong>${escapeHtml(formatShortDate(bill.date))}</strong></span>
+        <span class="meta-chip" title="Entered Date (added to app)">📥 ${escapeHtml(formatShortDate(enteredDate))}</span>
+        <span class="meta-chip meta-cat">${escapeHtml(cat.label)}</span>
+        <span class="bill-folder-chip" title="${escapeHtml(bill.folderPath)}">📁 ${escapeHtml(bill.folderPath)}</span>
+      </div>
+      <div class="bill-due-col ${dueInfo ? '' : 'empty-due'}">
+        <div class="bill-col-label">Due Date</div>
+        ${dueColHtml}
       </div>
     </div>
   `;

@@ -44,8 +44,12 @@ const CATEGORY_MAP = new Map(CATEGORIES.map(c => [c.id, c]));
 const CURRENCY_MAP = new Map(CURRENCIES.map(c => [c.code, c]));
 const MONEY_FORMATTERS = new Map();
 const READABLE_DATE_CACHE = new Map();
+const SHORT_DATE_CACHE = new Map();
 const READABLE_DATE_FMT = typeof Intl !== 'undefined'
   ? new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+  : null;
+const SHORT_DATE_FMT = typeof Intl !== 'undefined'
+  ? new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
   : null;
 
 export function loadSettings() {
@@ -188,6 +192,22 @@ export function formatReadableDate(dateStr) {
     : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
   if (READABLE_DATE_CACHE.size > 1500) READABLE_DATE_CACHE.clear();
   READABLE_DATE_CACHE.set(dateStr, formatted);
+  return formatted;
+}
+
+export function formatShortDate(dateStr) {
+  if (!dateStr) return '';
+  const cached = SHORT_DATE_CACHE.get(dateStr);
+  if (cached !== undefined) return cached;
+
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) return dateStr;
+  const d = new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const formatted = SHORT_DATE_FMT
+    ? SHORT_DATE_FMT.format(d)
+    : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  if (SHORT_DATE_CACHE.size > 1500) SHORT_DATE_CACHE.clear();
+  SHORT_DATE_CACHE.set(dateStr, formatted);
   return formatted;
 }
 

@@ -56,7 +56,7 @@ export function renderMonthlyChart(container, bills, year, currency, onMonthClic
   }).join('');
 
   container.innerHTML = `
-    <svg viewBox="0 0 ${width} ${height}" width="100%" height="220" role="img" aria-label="Monthly spending for ${year}">
+    <svg viewBox="0 0 ${width} ${height}" width="100%" role="img" aria-label="Monthly spending for ${year}">
       ${gridLines}
       ${bars}
     </svg>
