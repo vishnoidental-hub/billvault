@@ -1,15 +1,15 @@
-// Global Google Drive API Client (talks to Vercel /api/* endpoints — zero per-device Google login)
+// Global Google Drive API Client with Role-Based Authentication (Admin & View-Only User)
 // Optimized with:
-// - Single-request bootstrap (1 API call instead of /api/status + /api/bills waterfall)
-// - Instant local snapshot hydration (Stale-While-Revalidate boot in <20ms)
-// - Parallel multi-file uploads + Drive folderId reuse (skips 5 folder queries per repeat date/page)
-// - Fast PATCH endpoint for Mark Paid / Unpaid
-// - Client-side LRU Blob cache for 0ms repeat receipt previews
-import { generateId, loadSavedPin, savePin, normalizeFirmName } from './config.js';
+// - Single-request bootstrap (1 API call returns session, role, status & bills)
+// - Instant authenticated snapshot hydration (wiped cleanly on logout or 401)
+// - Parallel multi-file uploads + Drive folderId reuse
+// - Fast PATCH endpoint for Mark Paid / Unpaid (Admin only)
+// - Client-side LRU Blob cache (wiped on logout)
+import { generateId, normalizeFirmName } from './config.js';
 import { resizeImageFile } from './bill-scanner.js';
 
 const MAX_DIRECT_UPLOAD_BYTES = 3.8 * 1024 * 1024; // stay safely under Vercel 4.5 MB body limit
-const SNAPSHOT_CACHE_KEY = 'billvault_snapshot_v2';
+const SNAPSHOT_CACHE_KEY = 'billvault_snapshot_v3';
 const MAX_BLOB_CACHE_ITEMS = 15;
 
 /**
@@ -33,11 +33,15 @@ export class StorageManager {
   constructor(settings) {
     this.settings = settings;
     this.bills = [];
+    this.users = [];
+    this.userCount = 0;
     this.configured = false;
     this.hasClientCreds = false;
     this.missingEnv = [];
-    this.pinRequired = false;
-    this.pinUnlocked = true;
+    this.authenticated = false;
+    this.needsSetup = false;
+    this.pinRequiredForSetup = false;
+    this.currentUser = null;
     this.rootFolderName = 'Bills';
     this.rootFolderId = null;
     this.account = null;
@@ -45,6 +49,7 @@ export class StorageManager {
     this.aiModel = null;
     this.aiPrecisionMode = 'high';
     this.lastError = null;
+    this.onAuthExpired = null;
     this._fileBlobCache = new Map(); // driveFileId -> Blob (LRU)
     this._purgeLegacyLocalVault();
   }
@@ -52,6 +57,8 @@ export class StorageManager {
   _purgeLegacyLocalVault() {
     try {
       localStorage.removeItem('billvault_demo_seeded_v1');
+      localStorage.removeItem('billvault_snapshot_v2');
+      localStorage.removeItem('billvault_pin_v1');
       sessionStorage.removeItem('billvault_gis_token_v1');
       if (typeof indexedDB !== 'undefined' && indexedDB.deleteDatabase) {
         indexedDB.deleteDatabase('billvault_local_db_v1');
@@ -62,23 +69,23 @@ export class StorageManager {
   }
 
   /**
-   * Synchronously hydrates last-known Drive snapshot from localStorage for instant (<20ms) app boot.
-   * Returns true if cached bills/status were hydrated.
+   * Synchronously hydrates last-known authenticated Drive snapshot from localStorage for instant boot.
+   * Always validated against live /api/bills session check in background and wiped on logout / 401.
    */
   hydrateFromCache() {
     try {
       const raw = localStorage.getItem(SNAPSHOT_CACHE_KEY);
       if (!raw) return false;
       const snap = JSON.parse(raw);
-      if (!snap || !snap.configured) return false;
-      // Never hydrate protected bills if PIN is required and not saved on this device
-      if (snap.pinRequired && !loadSavedPin()) return false;
+      if (!snap || !snap.configured || !snap.authenticated || !snap.currentUser?.id) return false;
 
       this.configured = Boolean(snap.configured);
       this.hasClientCreds = Boolean(snap.hasClientCreds);
       this.missingEnv = Array.isArray(snap.missingEnv) ? snap.missingEnv : [];
-      this.pinRequired = Boolean(snap.pinRequired);
-      this.pinUnlocked = true;
+      this.authenticated = true;
+      this.needsSetup = false;
+      this.currentUser = snap.currentUser;
+      this.userCount = Number(snap.userCount) || 0;
       this.rootFolderName = snap.rootFolderName || 'Bills';
       this.rootFolderId = snap.rootFolderId || null;
       this.account = snap.account || null;
@@ -94,13 +101,15 @@ export class StorageManager {
 
   _persistSnapshot() {
     try {
-      if (!this.configured || !this.pinUnlocked) return;
+      if (!this.configured || !this.authenticated || !this.currentUser?.id) return;
       const snap = {
         savedAt: Date.now(),
         configured: this.configured,
         hasClientCreds: this.hasClientCreds,
         missingEnv: this.missingEnv,
-        pinRequired: this.pinRequired,
+        authenticated: true,
+        currentUser: this.currentUser,
+        userCount: this.userCount,
         rootFolderName: this.rootFolderName,
         rootFolderId: this.rootFolderId,
         account: this.account,
@@ -121,38 +130,265 @@ export class StorageManager {
     } catch {}
   }
 
+  clearAuthState({ needsSetup = false, pinRequiredForSetup = false } = {}) {
+    this.authenticated = false;
+    this.needsSetup = Boolean(needsSetup);
+    this.pinRequiredForSetup = Boolean(pinRequiredForSetup);
+    this.currentUser = null;
+    this.bills = [];
+    this.users = [];
+    this.userCount = 0;
+    this.rootFolderId = null;
+    this.account = null;
+    this.aiVisionConfigured = false;
+    this.aiModel = null;
+    this._fileBlobCache.clear();
+    this._clearSnapshot();
+  }
+
+  _handleUnauthorized(res, data) {
+    if (res.status !== 401) return false;
+    const wasAuthed = this.authenticated;
+    this.clearAuthState({
+      needsSetup: Boolean(data?.needsSetup || data?.code === 'SETUP_REQUIRED'),
+      pinRequiredForSetup: Boolean(data?.pinRequiredForSetup)
+    });
+    if (wasAuthed && typeof this.onAuthExpired === 'function') {
+      this.onAuthExpired(data);
+    }
+    return true;
+  }
+
   updateSettings(settings) {
     this.settings = settings;
   }
 
   _headers(extra = {}) {
-    const headers = { ...extra };
-    const pin = loadSavedPin();
-    if (pin) headers['x-billvault-pin'] = pin;
-    return headers;
+    return { ...extra };
+  }
+
+  isAuthenticated() {
+    return Boolean(this.authenticated && this.currentUser);
+  }
+
+  isAdmin() {
+    return Boolean(this.authenticated && this.currentUser?.role === 'admin');
   }
 
   isDriveConnected() {
-    return this.configured && this.pinUnlocked && !this.lastError;
+    return this.configured && this.authenticated && !this.lastError;
+  }
+
+  getCurrentUser() {
+    return this.currentUser;
   }
 
   getUser() {
     return this.account;
   }
 
-  async unlockWithPin(pin) {
-    savePin(pin);
+  // ---------- Authentication & User Management ----------
+
+  async setupAdmin({ displayName, username, password, setupPin = '' }) {
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'setup',
+        displayName,
+        username,
+        password,
+        setupPin
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not create Admin account.');
+    }
+    this.authenticated = true;
+    this.needsSetup = false;
+    this.currentUser = data.user;
     await this.loadBills({ forceRefresh: true });
-    return this.pinUnlocked;
+    return this.currentUser;
   }
 
+  async login({ username, password }) {
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'login',
+        username,
+        password
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 && (data.code === 'SETUP_REQUIRED' || data.needsSetup)) {
+      this.clearAuthState({ needsSetup: true, pinRequiredForSetup: Boolean(data.pinRequiredForSetup) });
+      throw new Error(data.error || 'Admin setup required.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Invalid username or password.');
+    }
+    this.authenticated = true;
+    this.needsSetup = false;
+    this.currentUser = data.user;
+    await this.loadBills({ forceRefresh: true });
+    return this.currentUser;
+  }
+
+  async logout() {
+    try {
+      await fetch('/api/users', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: this._headers({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ action: 'logout' })
+      });
+    } catch {
+      // Clear client state even if offline
+    }
+    this.clearAuthState({ needsSetup: false });
+  }
+
+  async changeMyPassword({ currentPassword, newPassword }) {
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'change_password',
+        currentPassword,
+        newPassword
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Could not update password.');
+    }
+    if (data.user) {
+      this.currentUser = data.user;
+      this._persistSnapshot();
+    }
+    return data.user;
+  }
+
+  async loadUsers({ forceRefresh = false } = {}) {
+    const url = forceRefresh ? '/api/users?refresh=1' : '/api/users';
+    const res = await fetch(url, {
+      credentials: 'same-origin',
+      headers: this._headers()
+    });
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to load users.');
+    }
+    this.users = Array.isArray(data.users) ? data.users : [];
+    this.userCount = this.users.length;
+    this._persistSnapshot();
+    return this.users;
+  }
+
+  async createUser({ displayName, username, password, role }) {
+    const res = await fetch('/api/users', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        action: 'create',
+        displayName,
+        username,
+        password,
+        role
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to create user.');
+    }
+    if (Array.isArray(data.users)) {
+      this.users = data.users;
+      this.userCount = this.users.length;
+      this._persistSnapshot();
+    }
+    return data.user;
+  }
+
+  async updateUser({ id, displayName, role, active, password }) {
+    const payload = { id };
+    if (displayName !== undefined) payload.displayName = displayName;
+    if (role !== undefined) payload.role = role;
+    if (active !== undefined) payload.active = active;
+    if (password !== undefined && password !== '') payload.password = password;
+
+    const res = await fetch('/api/users', {
+      method: 'PATCH',
+      credentials: 'same-origin',
+      headers: this._headers({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to update user.');
+    }
+    if (Array.isArray(data.users)) {
+      this.users = data.users;
+      this.userCount = this.users.length;
+    }
+    if (data.user && this.currentUser && data.user.id === this.currentUser.id) {
+      this.currentUser = data.user;
+    }
+    this._persistSnapshot();
+    return data.user;
+  }
+
+  async deleteUser(userId) {
+    const res = await fetch(`/api/users?id=${encodeURIComponent(userId)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: this._headers()
+    });
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || 'Failed to delete user.');
+    }
+    if (Array.isArray(data.users)) {
+      this.users = data.users;
+      this.userCount = this.users.length;
+      this._persistSnapshot();
+    }
+    return data.deletedId;
+  }
+
+  // ---------- Bills & Drive API ----------
+
   /**
-   * Single-request bootstrap: fetches Drive status, AI Vision config, account info, and bills in 1 round-trip.
+   * Single-request bootstrap: fetches session, role, Drive status, AI Vision config & bills in 1 round-trip.
    */
   async loadBills({ forceRefresh = false } = {}) {
     this.lastError = null;
     const endpoint = forceRefresh ? '/api/bills?refresh=1' : '/api/bills';
-    const res = await fetch(endpoint, { headers: this._headers() });
+    const res = await fetch(endpoint, {
+      credentials: 'same-origin',
+      headers: this._headers()
+    });
     let data = {};
     try {
       data = await res.json();
@@ -160,15 +396,15 @@ export class StorageManager {
       throw new Error('Could not reach BillVault server API.');
     }
 
-    if (res.status === 401 && data.code === 'PIN_REQUIRED') {
+    if (res.status === 401) {
       this.configured = Boolean(data.configured);
       this.hasClientCreds = Boolean(data.hasClientCreds);
       this.missingEnv = Array.isArray(data.missing) ? data.missing : [];
       this.rootFolderName = data.rootFolderName || this.rootFolderName;
-      this.pinRequired = true;
-      this.pinUnlocked = false;
-      this.bills = [];
-      this._clearSnapshot();
+      this.clearAuthState({
+        needsSetup: Boolean(data.needsSetup || data.code === 'SETUP_REQUIRED'),
+        pinRequiredForSetup: Boolean(data.pinRequiredForSetup)
+      });
       return this.bills;
     }
 
@@ -180,8 +416,11 @@ export class StorageManager {
     this.configured = Boolean(data.configured);
     this.hasClientCreds = Boolean(data.hasClientCreds);
     this.missingEnv = Array.isArray(data.missing) ? data.missing : [];
-    this.pinRequired = Boolean(data.pinRequired);
-    this.pinUnlocked = !this.pinRequired || data.pinValid !== false;
+    this.needsSetup = Boolean(data.needsSetup);
+    this.pinRequiredForSetup = Boolean(data.pinRequiredForSetup);
+    this.authenticated = Boolean(data.authenticated && data.user);
+    this.currentUser = data.user || null;
+    this.userCount = Number(data.userCount) || this.userCount || 0;
     this.rootFolderName = data.rootFolderName || this.rootFolderName;
     this.rootFolderId = data.rootFolderId || null;
     this.account = data.account || null;
@@ -190,7 +429,11 @@ export class StorageManager {
     this.aiPrecisionMode = data.aiPrecisionMode || 'high';
     this.bills = Array.isArray(data.bills) ? data.bills : [];
 
-    this._persistSnapshot();
+    if (this.configured && this.authenticated) {
+      this._persistSnapshot();
+    } else {
+      this._clearSnapshot();
+    }
     return this.bills;
   }
 
@@ -240,10 +483,14 @@ export class StorageManager {
 
       const res = await fetch('/api/upload', {
         method: 'POST',
+        credentials: 'same-origin',
         headers: this._headers(),
         body: form
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
+      if (this._handleUnauthorized(res, data)) {
+        throw new Error(data.error || 'Session expired. Please sign in again.');
+      }
       if (!res.ok) throw new Error(data.error || `Failed to upload ${rawFile.name}`);
       return data.file;
     }
@@ -252,6 +499,7 @@ export class StorageManager {
     if (onProgress) onProgress(`Starting large-file upload for ${rawFile.name}...`);
     const initRes = await fetch('/api/upload', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: this._headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         bill: billMeta,
@@ -263,7 +511,10 @@ export class StorageManager {
         firmId: folderHint?.firmId || ''
       })
     });
-    const initData = await initRes.json();
+    const initData = await initRes.json().catch(() => ({}));
+    if (this._handleUnauthorized(initRes, initData)) {
+      throw new Error(initData.error || 'Session expired. Please sign in again.');
+    }
     if (!initRes.ok || !initData.uploadUrl) {
       throw new Error(initData.error || 'Could not start large-file Drive upload.');
     }
@@ -309,7 +560,6 @@ export class StorageManager {
       uploadedFiles.push(uploaded);
       if (uploaded.folderId) folderHint = { folderId: uploaded.folderId, firmId: uploaded.firmId || folderHint.firmId };
     } else if (newFiles.length > 1) {
-      // If folder already exists, upload ALL files in parallel; otherwise upload file 0 first to create folder once, then rest in parallel
       if (folderHint.folderId) {
         if (onProgress) onProgress(`Uploading ${newFiles.length} files in parallel to Google Drive...`);
         const results = await Promise.all(
@@ -337,6 +587,7 @@ export class StorageManager {
     if (onProgress) onProgress('Saving bill details & updating Google Drive index...');
     const res = await fetch('/api/bills', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: this._headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         bill: {
@@ -349,7 +600,10 @@ export class StorageManager {
         removedFileIds
       })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Failed to save bill.');
 
     this.bills = Array.isArray(data.bills) ? data.bills : this.bills;
@@ -360,9 +614,13 @@ export class StorageManager {
   async deleteBill(billId) {
     const res = await fetch(`/api/bills?id=${encodeURIComponent(billId)}`, {
       method: 'DELETE',
+      credentials: 'same-origin',
       headers: this._headers()
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Failed to delete bill.');
     this.bills = Array.isArray(data.bills) ? data.bills : this.bills.filter(b => b.id !== billId);
     this._persistSnapshot();
@@ -371,7 +629,6 @@ export class StorageManager {
   async getFileBlob(fileMeta) {
     const fid = fileMeta.driveFileId || fileMeta.id;
     if (fid && this._fileBlobCache.has(fid)) {
-      // Refresh LRU position
       const cached = this._fileBlobCache.get(fid);
       this._fileBlobCache.delete(fid);
       this._fileBlobCache.set(fid, cached);
@@ -384,15 +641,16 @@ export class StorageManager {
       name: fileMeta.name || 'receipt'
     });
     const res = await fetch(`/api/file?${params.toString()}`, {
+      credentials: 'same-origin',
       headers: this._headers()
     });
     if (!res.ok) {
-      let msg = 'Could not load receipt preview from Google Drive.';
+      let data = {};
       try {
-        const j = await res.json();
-        if (j.error) msg = j.error;
+        data = await res.json();
       } catch {}
-      throw new Error(msg);
+      this._handleUnauthorized(res, data);
+      throw new Error(data.error || 'Could not load receipt preview from Google Drive.');
     }
     const blob = await res.blob();
     if (fid) {
@@ -408,9 +666,13 @@ export class StorageManager {
   async rebuildDriveIndex() {
     const res = await fetch('/api/rebuild', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: this._headers()
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Failed to rebuild Drive index.');
     this.bills = Array.isArray(data.bills) ? data.bills : [];
     this._persistSnapshot();
@@ -420,10 +682,14 @@ export class StorageManager {
   async saveGlobalAiConfig({ apiKey = '', precisionMode = 'high' }) {
     const res = await fetch('/api/ai-config', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: this._headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ apiKey, precisionMode })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Failed to verify Gemini API key.');
     this.aiVisionConfigured = true;
     this.aiModel = data.verifiedModel || 'gemini-3.8-flash';
@@ -433,15 +699,19 @@ export class StorageManager {
   }
 
   /**
-   * Uses fast PATCH /api/bills (zero folder lookups!) for instant Mark Paid / Unpaid updates.
+   * Uses fast PATCH /api/bills (Admin only) for instant Mark Paid / Unpaid updates.
    */
   async toggleBillPaid(billId, paid = true) {
     const res = await fetch('/api/bills', {
       method: 'PATCH',
+      credentials: 'same-origin',
       headers: this._headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ id: billId, paid: Boolean(paid) })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Failed to update payment status.');
     if (Array.isArray(data.bills)) {
       this.bills = data.bills;
@@ -451,7 +721,10 @@ export class StorageManager {
   }
 
   async getPushServerStatus() {
-    const res = await fetch('/api/push-config', { headers: this._headers() });
+    const res = await fetch('/api/push-config', {
+      credentials: 'same-origin',
+      headers: this._headers()
+    });
     if (!res.ok) return { configured: false, subscriberCount: 0 };
     return await res.json();
   }
@@ -483,6 +756,7 @@ export class StorageManager {
 
     const res = await fetch('/api/push-config', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: this._headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         action: 'subscribe',
@@ -490,7 +764,10 @@ export class StorageManager {
         deviceLabel: deviceLabel || navigator.userAgent.slice(0, 64)
       })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Failed to register push notifications.');
     return { subscription: sub, subscriberCount: data.subscriberCount || 1 };
   }
@@ -506,13 +783,17 @@ export class StorageManager {
     }
     const res = await fetch('/api/push-config', {
       method: 'POST',
+      credentials: 'same-origin',
       headers: this._headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         action: 'test',
         subscription: subJson
       })
     });
-    const data = await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (this._handleUnauthorized(res, data)) {
+      throw new Error(data.error || 'Session expired. Please sign in again.');
+    }
     if (!res.ok) throw new Error(data.error || 'Test notification failed.');
     return data;
   }

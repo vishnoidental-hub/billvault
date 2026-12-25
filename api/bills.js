@@ -1,8 +1,7 @@
-// GET, POST, PATCH, DELETE /api/bills — Fast Global Google Drive Bills CRUD + Single-Call Bootstrap
+// GET, POST, PATCH, DELETE /api/bills — Fast Global Google Drive Bills CRUD + Single-Call Bootstrap (RBAC Protected)
+import { metric } from '@vercel/functions';
 import {
   getEnvConfig,
-  verifyPin,
-  getAccessToken,
   fetchDriveAccountInfo,
   loadBillsIndex,
   saveBillsIndex,
@@ -14,31 +13,13 @@ import {
   resolveGeminiConfig,
   safeWaitUntil
 } from './_drive.js';
+import { resolveAuthContext, requireAuth, buildClearCookieHeader } from './_auth.js';
 
 export async function GET(request) {
   try {
     const cfg = getEnvConfig();
     const url = new URL(request.url);
-    const pinProvided = (request.headers.get('x-billvault-pin') || url.searchParams.get('pin') || '').trim();
-    const pinValid = !cfg.appPin || pinProvided === cfg.appPin;
     const forceRefresh = url.searchParams.get('refresh') === '1';
-
-    if (!pinValid) {
-      return Response.json(
-        {
-          error: 'Passcode required',
-          code: 'PIN_REQUIRED',
-          configured: cfg.isConfigured,
-          hasClientCreds: cfg.hasClientCreds,
-          missing: cfg.missing,
-          rootFolderName: cfg.rootFolderName,
-          pinRequired: true,
-          pinValid: false,
-          bills: []
-        },
-        { status: 401 }
-      );
-    }
 
     if (!cfg.isConfigured) {
       return Response.json(
@@ -47,28 +28,76 @@ export async function GET(request) {
           hasClientCreds: cfg.hasClientCreds,
           missing: cfg.missing,
           rootFolderName: cfg.rootFolderName,
-          pinRequired: Boolean(cfg.appPin),
-          pinValid: true,
+          needsSetup: false,
+          authenticated: false,
+          user: null,
+          pinRequiredForSetup: Boolean(cfg.appPin),
           aiVisionConfigured: false,
           aiModel: null,
           aiPrecisionMode: 'high',
           bills: []
         },
-        { status: 200 }
+        { status: 200, headers: { 'Cache-Control': 'no-store' } }
       );
     }
 
-    const token = await getAccessToken();
+    const ctx = await resolveAuthContext(request, { bypassUsersCache: forceRefresh });
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    if (ctx.cookieInvalid) {
+      headers.set('Set-Cookie', buildClearCookieHeader(request));
+    }
 
-    // Fetch index, account info, and AI config in parallel (all cached on warm hits!)
+    if (ctx.needsSetup) {
+      return Response.json(
+        {
+          error: 'Create the first Admin account to activate BillVault.',
+          code: 'SETUP_REQUIRED',
+          configured: true,
+          hasClientCreds: cfg.hasClientCreds,
+          missing: [],
+          rootFolderName: cfg.rootFolderName,
+          needsSetup: true,
+          authenticated: false,
+          user: null,
+          pinRequiredForSetup: Boolean(cfg.appPin),
+          bills: []
+        },
+        { status: 401, headers }
+      );
+    }
+
+    if (!ctx.authenticated || !ctx.user) {
+      return Response.json(
+        {
+          error: 'Please sign in to access BillVault.',
+          code: 'AUTH_REQUIRED',
+          configured: true,
+          hasClientCreds: cfg.hasClientCreds,
+          missing: [],
+          rootFolderName: cfg.rootFolderName,
+          needsSetup: false,
+          authenticated: false,
+          user: null,
+          bills: []
+        },
+        { status: 401, headers }
+      );
+    }
+
+    const token = ctx.token;
+    const isAdmin = ctx.user.role === 'admin';
+
+    // Fetch index (plus admin-only account info & AI config in parallel on admin sessions)
     const [{ bills, rootFolderId }, account, aiConf] = await Promise.all([
       loadBillsIndex(token, cfg.rootFolderName, { bypassCache: forceRefresh }),
-      fetchDriveAccountInfo(token, { bypassCache: forceRefresh }),
-      resolveGeminiConfig(() => Promise.resolve(token), cfg.rootFolderName, { bypassCache: forceRefresh }).catch(() => ({
-        apiKey: '',
-        verifiedModel: null,
-        precisionMode: 'high'
-      }))
+      isAdmin ? fetchDriveAccountInfo(token, { bypassCache: forceRefresh }) : Promise.resolve(null),
+      isAdmin
+        ? resolveGeminiConfig(() => Promise.resolve(token), cfg.rootFolderName, { bypassCache: forceRefresh }).catch(() => ({
+            apiKey: '',
+            verifiedModel: null,
+            precisionMode: 'high'
+          }))
+        : Promise.resolve(null)
     ]);
 
     return Response.json(
@@ -76,19 +105,19 @@ export async function GET(request) {
         configured: true,
         hasClientCreds: cfg.hasClientCreds,
         missing: [],
-        pinRequired: Boolean(cfg.appPin),
-        pinValid: true,
+        needsSetup: false,
+        authenticated: true,
+        user: ctx.user,
+        userCount: isAdmin ? ctx.users.length : null,
         rootFolderName: cfg.rootFolderName,
-        rootFolderId,
-        account,
-        aiVisionConfigured: Boolean(aiConf?.apiKey),
-        aiModel: aiConf?.verifiedModel || null,
-        aiPrecisionMode: aiConf?.precisionMode || 'high',
+        rootFolderId: isAdmin ? rootFolderId : null,
+        account: isAdmin ? account : null,
+        aiVisionConfigured: isAdmin ? Boolean(aiConf?.apiKey) : false,
+        aiModel: isAdmin ? (aiConf?.verifiedModel || null) : null,
+        aiPrecisionMode: isAdmin ? (aiConf?.precisionMode || 'high') : 'high',
         bills
       },
-      {
-        headers: { 'Cache-Control': 'no-store' }
-      }
+      { headers }
     );
   } catch (err) {
     console.error('GET /api/bills error:', err);
@@ -98,14 +127,10 @@ export async function GET(request) {
 
 export async function POST(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
-
+    const cfg = auth.cfg;
     const body = await request.json();
     const billInput = body?.bill;
     const removedFileIds = Array.isArray(body?.removedFileIds) ? body.removedFileIds : [];
@@ -114,7 +139,7 @@ export async function POST(request) {
       return Response.json({ error: 'Bill date and vendor are required.' }, { status: 400 });
     }
 
-    const token = await getAccessToken();
+    const token = auth.token;
     // Read latest bills-index directly from Drive (using cached token & cached fileId -> 1 fast GET)
     const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
     const knownFirms = Array.from(new Set(bills.map(b => b.firm).filter(Boolean)));
@@ -199,6 +224,8 @@ export async function POST(request) {
       folderId: hierarchy.dateId,
       folderPath: hierarchy.pathString,
       files: finalFiles,
+      createdBy: existingBill?.createdBy || auth.user.username,
+      updatedBy: auth.user.username,
       createdAt: existingBill?.createdAt || billInput.createdAt || now,
       updatedAt: now
     };
@@ -210,6 +237,7 @@ export async function POST(request) {
     nextBills.sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.createdAt || '').localeCompare(a.createdAt || ''));
 
     await saveBillsIndex(token, nextBills, cfg.rootFolderName, indexFileId);
+    metric('bills.saved', 1, { outcome: 'success', mode: existingBill ? 'update' : 'create' });
 
     // Trash removed attachments in parallel in the background so the user gets an instant response
     const validRemoved = removedFileIds.filter(Boolean);
@@ -223,28 +251,25 @@ export async function POST(request) {
     });
   } catch (err) {
     console.error('POST /api/bills error:', err);
+    metric('bills.saved', 1, { outcome: 'error' });
     return Response.json({ error: err.message || 'Failed to save bill' }, { status: 500 });
   }
 }
 
-// Fast-path PATCH /api/bills — Instant Mark Paid / Unpaid with ZERO Drive folder lookups
+// Fast-path PATCH /api/bills — Instant Mark Paid / Unpaid with ZERO Drive folder lookups (Admin only)
 export async function PATCH(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
-
+    const cfg = auth.cfg;
     const body = await request.json();
     const id = String(body?.id || '').trim();
     if (!id) {
       return Response.json({ error: 'Missing bill id.' }, { status: 400 });
     }
 
-    const token = await getAccessToken();
+    const token = auth.token;
     const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
     const existing = bills.find(b => b.id === id);
     if (!existing) {
@@ -257,11 +282,13 @@ export async function PATCH(request) {
       ...existing,
       paid,
       paidAt: paid ? (existing.paidAt || now) : null,
+      updatedBy: auth.user.username,
       updatedAt: now
     };
 
     const nextBills = bills.map(b => (b.id === id ? updated : b));
     await saveBillsIndex(token, nextBills, cfg.rootFolderName, indexFileId);
+    metric('bills.paid_toggled', 1, { paid: String(paid) });
 
     return Response.json({ bill: updated, bills: nextBills });
   } catch (err) {
@@ -272,26 +299,23 @@ export async function PATCH(request) {
 
 export async function DELETE(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
-
+    const cfg = auth.cfg;
     const url = new URL(request.url);
     const billId = url.searchParams.get('id');
     if (!billId) {
       return Response.json({ error: 'Missing bill id.' }, { status: 400 });
     }
 
-    const token = await getAccessToken();
+    const token = auth.token;
     const { bills, indexFileId } = await loadBillsIndex(token, cfg.rootFolderName, { skipIndexCache: true });
     const target = bills.find(b => b.id === billId);
 
     const nextBills = bills.filter(b => b.id !== billId);
     await saveBillsIndex(token, nextBills, cfg.rootFolderName, indexFileId);
+    metric('bills.deleted', 1, { outcome: 'success' });
 
     // Move Drive attachments to Trash concurrently in background so Delete feels instant
     const fileIdsToTrash = (target?.files || []).map(f => f.driveFileId).filter(Boolean);
@@ -302,6 +326,7 @@ export async function DELETE(request) {
     return Response.json({ deletedId: billId, bills: nextBills });
   } catch (err) {
     console.error('DELETE /api/bills error:', err);
+    metric('bills.deleted', 1, { outcome: 'error' });
     return Response.json({ error: err.message || 'Failed to delete bill' }, { status: 500 });
   }
 }

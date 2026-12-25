@@ -21,10 +21,13 @@ import { scanBillFile } from './bill-scanner.js';
 // ---------- State ----------
 const state = {
   settings: loadSettings(),
-  view: 'overview', // 'overview' | 'folders' | 'bills' | 'settings'
+  view: 'overview', // 'overview' | 'folders' | 'firms' | 'bills' | 'users' | 'settings'
   loading: true,
   syncing: false,
   scanning: false,
+  usersLoading: false,
+  usersLoaded: false,
+  editingUser: null,
   selectedChartYear: String(new Date().getFullYear()),
   folderDateMode: 'bill', // 'bill' | 'due' | 'entered'
   folderSelection: { year: null, month: null, date: null },
@@ -105,6 +108,10 @@ function isMobileDevice() {
 }
 
 function triggerOneTapQuickScan() {
+  if (!storage.isAdmin()) {
+    showToast('View-only accounts cannot add bills. Ask an Admin to upload bills.', 'info');
+    return;
+  }
   if (!storage.isDriveConnected()) {
     showToast('Finish the one-time global Google Drive setup first.', 'info');
     navigateTo('settings');
@@ -113,6 +120,34 @@ function triggerOneTapQuickScan() {
   const inputId = isMobileDevice() ? 'quickScanCameraInput' : 'quickScanFileInput';
   document.getElementById(inputId)?.click();
 }
+
+function closeAllModals() {
+  closeBillFormModal();
+  closeBillDetailModal();
+  closeUserEditModal();
+  document.getElementById('urgentDueModal')?.classList.remove('open');
+}
+
+async function handleSignOut() {
+  closeAllModals();
+  await storage.logout();
+  state.usersLoaded = false;
+  state.usersLoading = false;
+  state.view = 'overview';
+  updateChrome();
+  renderCurrentView();
+  showToast('Signed out of BillVault.', 'info');
+}
+
+storage.onAuthExpired = () => {
+  closeAllModals();
+  state.usersLoaded = false;
+  state.usersLoading = false;
+  state.view = 'overview';
+  updateChrome();
+  renderCurrentView();
+  showToast('Your session ended. Please sign in again.', 'info');
+};
 
 function applyTheme(theme) {
   document.documentElement.setAttribute('data-theme', theme === 'dark' ? 'dark' : 'light');
@@ -280,6 +315,10 @@ async function refreshLocalPushStatus() {
 }
 
 async function handleQuickMarkPaid(billId, paid = true) {
+  if (!storage.isAdmin()) {
+    showToast('Only Admins can change payment status.', 'info');
+    return;
+  }
   const target = storage.bills.find(b => b.id === billId);
   const prevPaid = target ? Boolean(target.paid) : !paid;
   const prevPaidAt = target ? target.paidAt : null;
@@ -325,12 +364,13 @@ function renderGlobalAlertCenter() {
   const container = document.getElementById('globalAlertContainer');
   if (!container) return;
 
-  if (state.loading || !storage.isDriveConnected() || state.view === 'settings') {
+  if (state.loading || !storage.isDriveConnected() || state.view === 'settings' || state.view === 'users') {
     container.innerHTML = '';
     return;
   }
 
   const currency = state.settings.currency || 'INR';
+  const isAdmin = storage.isAdmin();
   const { overdue, dueToday, upcoming5Days } = getActiveDueAlertBuckets(storage.bills);
   const criticalItems = [...dueToday, ...overdue];
 
@@ -379,7 +419,7 @@ function renderGlobalAlertCenter() {
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <strong class="tabular" style="font-size:14.5px;color:var(--danger);">${escapeHtml(formatMoney(bill.amount, bill.currency || currency))}</strong>
                 <button class="btn btn-sm" data-alert-view="${escapeHtml(bill.id)}" type="button">View</button>
-                <button class="btn btn-sm btn-primary" data-alert-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>
+                ${isAdmin ? `<button class="btn btn-sm btn-primary" data-alert-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>` : ''}
               </div>
             </div>
           `).join('')}
@@ -412,7 +452,7 @@ function renderGlobalAlertCenter() {
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                 <strong class="tabular" style="font-size:14px;">${escapeHtml(formatMoney(bill.amount, bill.currency || currency))}</strong>
                 <button class="btn btn-sm" data-alert-view="${escapeHtml(bill.id)}" type="button">View</button>
-                <button class="btn btn-sm" data-alert-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>
+                ${isAdmin ? `<button class="btn btn-sm" data-alert-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>` : ''}
               </div>
             </div>
           `).join('')}
@@ -464,6 +504,7 @@ function renderUrgentDueModalIfNeeded(playSound = true, refreshOnly = false) {
   }
 
   const currency = state.settings.currency || 'INR';
+  const isAdmin = storage.isAdmin();
   const totalCrit = criticalItems.reduce((s, x) => s + (Number(x.bill.amount) || 0), 0);
 
   body.innerHTML = `
@@ -486,7 +527,9 @@ function renderUrgentDueModalIfNeeded(playSound = true, refreshOnly = false) {
           </div>
           <div style="display:flex;align-items:center;gap:8px;">
             <strong class="tabular" style="color:var(--danger);">${escapeHtml(formatMoney(bill.amount, bill.currency || currency))}</strong>
-            <button class="btn btn-sm btn-primary" data-modal-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>
+            ${isAdmin
+              ? `<button class="btn btn-sm btn-primary" data-modal-paid="${escapeHtml(bill.id)}" type="button">✅ Mark Paid</button>`
+              : `<button class="btn btn-sm" data-modal-view="${escapeHtml(bill.id)}" type="button">View</button>`}
           </div>
         </div>
       `).join('')}
@@ -495,6 +538,13 @@ function renderUrgentDueModalIfNeeded(playSound = true, refreshOnly = false) {
 
   body.querySelectorAll('[data-modal-paid]').forEach(btn => {
     btn.addEventListener('click', () => handleQuickMarkPaid(btn.getAttribute('data-modal-paid'), true));
+  });
+  body.querySelectorAll('[data-modal-view]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const bill = storage.bills.find(b => b.id === btn.getAttribute('data-modal-view'));
+      modal.classList.remove('open');
+      if (bill) openBillDetailModal(bill);
+    });
   });
 
   if (!refreshOnly) {
@@ -635,38 +685,181 @@ function renderLoadingCardHtml() {
   `;
 }
 
-function renderPinGateHtml() {
+function renderLoginGateHtml() {
   return `
-    <div class="card" style="max-width:420px;margin:44px auto;text-align:center;padding:32px 26px;">
-      <img src="./icons/icon.svg" alt="BillVault" style="width:56px;height:56px;border-radius:14px;margin-bottom:14px;" />
-      <h2 style="margin:0 0 6px;font-size:20px;font-weight:800;">Enter Clinic Passcode</h2>
-      <p style="margin:0 0 18px;font-size:13.5px;color:var(--text-muted);">
-        Unlock BillVault once on this device to access your global Google Drive bills.
-      </p>
-      <form id="pinUnlockForm" style="display:flex;flex-direction:column;gap:12px;">
-        <input class="input" type="password" id="pinInput" placeholder="Enter passcode" autocomplete="current-password" required style="text-align:center;font-size:16px;letter-spacing:0.12em;" />
-        <button class="btn btn-primary" type="submit">Unlock BillVault</button>
-      </form>
+    <div class="auth-screen-wrap">
+      <div class="auth-card">
+        <div class="auth-hero">
+          <img src="./icons/icon.svg" alt="BillVault" />
+          <h2>Sign in to BillVault</h2>
+          <p>Enter your Admin or User account credentials to access your clinic bills.</p>
+        </div>
+        <div class="auth-error-box" id="authErrorBox" role="alert"></div>
+        <form id="loginForm" style="display:flex;flex-direction:column;gap:13px;">
+          <div class="form-field">
+            <label class="form-label" for="loginUsernameInput">Username</label>
+            <input class="input" type="text" id="loginUsernameInput" placeholder="e.g. admin" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="loginPasswordInput">Password</label>
+            <div class="password-wrap">
+              <input class="input" type="password" id="loginPasswordInput" placeholder="Enter your password" autocomplete="current-password" required />
+              <button class="password-toggle-btn" type="button" data-toggle-pwd="loginPasswordInput" aria-label="Show password">👁️</button>
+            </div>
+          </div>
+          <button class="btn btn-primary" id="loginSubmitBtn" type="submit" style="margin-top:4px;padding:11px 16px;">Sign In</button>
+        </form>
+        <div class="auth-role-summary">
+          <strong>Access Levels:</strong><br/>
+          🛡️ <strong>Admin</strong> — Add, scan, edit, mark paid, delete bills &amp; manage users.<br/>
+          👁️ <strong>User</strong> — View bills, download receipts &amp; export CSV (read-only).
+        </div>
+      </div>
     </div>
   `;
 }
 
-function bindPinGate(container) {
-  container.querySelector('#pinUnlockForm')?.addEventListener('submit', async (e) => {
+function bindPasswordToggles(root) {
+  root.querySelectorAll('[data-toggle-pwd]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = root.querySelector(`#${btn.getAttribute('data-toggle-pwd')}`);
+      if (!target) return;
+      const isPwd = target.type === 'password';
+      target.type = isPwd ? 'text' : 'password';
+      btn.textContent = isPwd ? '🙈' : '👁️';
+      btn.setAttribute('aria-label', isPwd ? 'Hide password' : 'Show password');
+    });
+  });
+}
+
+function bindLoginGate(container) {
+  bindPasswordToggles(container);
+  container.querySelector('#loginUsernameInput')?.focus();
+
+  container.querySelector('#loginForm')?.addEventListener('submit', async (e) => {
     e.preventDefault();
-    const pin = container.querySelector('#pinInput')?.value.trim();
-    if (!pin) return;
+    const errBox = container.querySelector('#authErrorBox');
+    const submitBtn = container.querySelector('#loginSubmitBtn');
+    const username = container.querySelector('#loginUsernameInput')?.value.trim();
+    const password = container.querySelector('#loginPasswordInput')?.value || '';
+    if (!username || !password) return;
+
+    errBox.className = 'auth-error-box';
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Signing in...';
+
     try {
-      const ok = await storage.unlockWithPin(pin);
-      if (ok) {
-        showToast('Unlocked! Connected to global Google Drive.', 'success');
+      const user = await storage.login({ username, password });
+      state.usersLoaded = false;
+      state.view = 'overview';
+      const todaySeg = getDateFolderSegments(getTodayISO(), storage.rootFolderName || 'Bills');
+      state.expandedYears.add(todaySeg.year);
+      state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
+      updateChrome();
+      renderCurrentView();
+      evaluateScheduledAlerts(true);
+      showToast(`Welcome, ${user.displayName} (${user.role === 'admin' ? 'Admin' : 'View Only'})!`, 'success');
+    } catch (err) {
+      if (storage.needsSetup) {
         updateChrome();
         renderCurrentView();
-      } else {
-        showToast('Incorrect passcode. Please try again.', 'error');
+        return;
       }
+      errBox.textContent = err.message || 'Invalid username or password.';
+      errBox.className = 'auth-error-box visible';
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Sign In';
+    }
+  });
+}
+
+function renderFirstAdminSetupHtml() {
+  return `
+    <div class="auth-screen-wrap" style="max-width:480px;">
+      <div class="auth-card">
+        <div class="auth-hero">
+          <img src="./icons/icon.svg" alt="BillVault" />
+          <h2>Create First Admin Account</h2>
+          <p>Set up your Admin login once. Afterward, you can add View-Only Users or extra Admins from the <strong>Users</strong> tab.</p>
+        </div>
+        <div class="auth-error-box" id="setupErrorBox" role="alert"></div>
+        <form id="setupAdminForm" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-field">
+            <label class="form-label" for="setupDisplayNameInput">Full Name / Display Name *</label>
+            <input class="input" type="text" id="setupDisplayNameInput" placeholder="e.g. Dr. Vishnoi" maxlength="64" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="setupUsernameInput">Admin Username *</label>
+            <input class="input" type="text" id="setupUsernameInput" placeholder="e.g. admin" autocomplete="username" autocapitalize="none" spellcheck="false" minlength="2" maxlength="32" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="setupPasswordInput">Password * (min 4 characters)</label>
+            <div class="password-wrap">
+              <input class="input" type="password" id="setupPasswordInput" placeholder="Choose a secure password" autocomplete="new-password" minlength="4" maxlength="128" required />
+              <button class="password-toggle-btn" type="button" data-toggle-pwd="setupPasswordInput" aria-label="Show password">👁️</button>
+            </div>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="setupConfirmPasswordInput">Confirm Password *</label>
+            <input class="input" type="password" id="setupConfirmPasswordInput" placeholder="Re-enter password" autocomplete="new-password" minlength="4" maxlength="128" required />
+          </div>
+          ${storage.pinRequiredForSetup ? `
+            <div class="form-field">
+              <label class="form-label" for="setupPinInput">Existing Clinic Passcode (APP_PIN) *</label>
+              <input class="input" type="password" id="setupPinInput" placeholder="Enter existing clinic passcode" required />
+            </div>
+          ` : ''}
+          <button class="btn btn-primary" id="setupAdminSubmitBtn" type="submit" style="margin-top:4px;padding:11px 16px;">🛡️ Create Admin &amp; Sign In</button>
+        </form>
+        <div class="auth-role-summary">
+          Stored securely in your private Google Drive (<code>billvault-users.json</code>) with salted scrypt password hashing — zero external database required.
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function bindFirstAdminSetup(container) {
+  bindPasswordToggles(container);
+  container.querySelector('#setupDisplayNameInput')?.focus();
+
+  container.querySelector('#setupAdminForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errBox = container.querySelector('#setupErrorBox');
+    const submitBtn = container.querySelector('#setupAdminSubmitBtn');
+    const displayName = container.querySelector('#setupDisplayNameInput')?.value.trim() || '';
+    const username = container.querySelector('#setupUsernameInput')?.value.trim() || '';
+    const password = container.querySelector('#setupPasswordInput')?.value || '';
+    const confirmPassword = container.querySelector('#setupConfirmPasswordInput')?.value || '';
+    const setupPin = container.querySelector('#setupPinInput')?.value.trim() || '';
+
+    errBox.className = 'auth-error-box';
+
+    if (password !== confirmPassword) {
+      errBox.textContent = 'Passwords do not match.';
+      errBox.className = 'auth-error-box visible';
+      return;
+    }
+
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Creating Admin...';
+
+    try {
+      const user = await storage.setupAdmin({ displayName, username, password, setupPin });
+      state.usersLoaded = false;
+      state.view = 'overview';
+      const todaySeg = getDateFolderSegments(getTodayISO(), storage.rootFolderName || 'Bills');
+      state.expandedYears.add(todaySeg.year);
+      state.expandedMonths.add(`${todaySeg.year}/${todaySeg.month}`);
+      updateChrome();
+      renderCurrentView();
+      evaluateScheduledAlerts(true);
+      showToast(`Admin account "${user.username}" created! You can now add Users under the Users tab.`, 'success');
     } catch (err) {
-      showToast(err.message || 'Unlock failed.', 'error');
+      errBox.textContent = err.message || 'Could not create Admin account.';
+      errBox.className = 'auth-error-box visible';
+      submitBtn.disabled = false;
+      submitBtn.textContent = '🛡️ Create Admin & Sign In';
     }
   });
 }
@@ -756,15 +949,35 @@ function bindGlobalSetupCard(container) {
 
 // ---------- Chrome & Navigation ----------
 function updateChrome() {
+  const isAuthed = storage.isAuthenticated();
+  const isAdmin = storage.isAdmin();
+  const currentUser = storage.getCurrentUser();
+  const isAuthLocked = !state.loading && storage.configured && !isAuthed;
+
+  if (isAuthed && !isAdmin && state.view === 'users') {
+    state.view = 'overview';
+  }
+
+  document.body.classList.toggle('auth-locked', isAuthLocked);
+  document.body.classList.toggle('role-admin', isAuthed && isAdmin);
+  document.body.classList.toggle('role-user', isAuthed && !isAdmin);
+
   const bills = storage.bills;
   const uniqueDates = new Set(bills.map(b => b.date).filter(Boolean));
   const uniqueFirms = getKnownFirms(bills);
   const navBillCount = document.getElementById('navBillCount');
   const navDateCount = document.getElementById('navDateCount');
   const navFirmCount = document.getElementById('navFirmCount');
+  const navUserCount = document.getElementById('navUserCount');
   if (navBillCount) navBillCount.textContent = bills.length;
   if (navDateCount) navDateCount.textContent = uniqueDates.size;
   if (navFirmCount) navFirmCount.textContent = uniqueFirms.length;
+  if (navUserCount) navUserCount.textContent = storage.userCount || storage.users.length || '—';
+
+  const sidebarSettingsLbl = document.getElementById('sidebarSettingsNavLabel');
+  if (sidebarSettingsLbl) sidebarSettingsLbl.textContent = isAdmin ? 'Drive & Settings' : 'Settings';
+  const mobileSettingsLbl = document.getElementById('mobileSettingsNavLabel');
+  if (mobileSettingsLbl) mobileSettingsLbl.textContent = isAdmin ? 'Drive' : 'Settings';
 
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('data-view') === state.view);
@@ -775,40 +988,47 @@ function updateChrome() {
     folders: 'Date Folders',
     firms: 'Firm Folders',
     bills: 'All Bills',
-    settings: 'Drive & Settings'
+    users: 'Users & Roles',
+    settings: isAdmin ? 'Drive & Settings' : 'Account & Settings'
   };
-  document.getElementById('topbarTitle').textContent = titles[state.view] || 'BillVault';
+  document.getElementById('topbarTitle').textContent = isAuthLocked
+    ? (storage.needsSetup ? 'Admin Setup' : 'Sign In')
+    : (titles[state.view] || 'BillVault');
 
   const isDrive = storage.isDriveConnected();
-  const user = storage.getUser();
+  const driveAccount = storage.getUser();
   const pill = document.getElementById('topbarModePill');
   if (state.loading) {
-    pill.className = 'pill-badge';
+    pill.className = 'pill-badge topbar-authed-only';
     pill.innerHTML = `Connecting...`;
   } else if (state.syncing && isDrive) {
-    pill.className = 'pill-badge drive';
+    pill.className = 'pill-badge drive topbar-authed-only';
     pill.innerHTML = `<span class="status-dot drive"></span><span>Syncing...</span>`;
-  } else if (isDrive) {
-    pill.className = 'pill-badge drive';
-    pill.innerHTML = `<span class="status-dot drive"></span><span><span class="pill-prefix">Global </span>Drive</span>`;
+  } else if (isDrive && currentUser) {
+    pill.className = `pill-badge ${isAdmin ? 'drive' : ''} topbar-authed-only`;
+    pill.title = `Signed in as ${currentUser.displayName} (@${currentUser.username}) — ${isAdmin ? 'Admin' : 'View-Only User'}`;
+    pill.innerHTML = isAdmin
+      ? `<span>🛡️</span><span>Admin<span class="pill-prefix"> · ${escapeHtml(currentUser.username)}</span></span>`
+      : `<span>👁️</span><span>View<span class="pill-prefix"> Only · ${escapeHtml(currentUser.username)}</span></span>`;
   } else {
-    pill.className = 'pill-badge local';
+    pill.className = 'pill-badge local topbar-authed-only';
     pill.innerHTML = `<span class="status-dot local"></span><span>Setup<span class="pill-prefix"> Needed</span></span>`;
   }
 
   const card = document.getElementById('sidebarStorageCard');
-  if (isDrive) {
+  if (isDrive && currentUser) {
     card.innerHTML = `
-      <div class="storage-status-row">
-        <span class="status-dot drive"></span>
-        <span>Global Drive Active</span>
+      <div class="account-mini-header">
+        <div class="account-mini-name" title="${escapeHtml(currentUser.displayName)}">${escapeHtml(currentUser.displayName)}</div>
+        <span class="role-pill ${isAdmin ? 'admin' : 'user'}">${isAdmin ? '🛡️ Admin' : '👁️ Viewer'}</span>
       </div>
-      <div class="storage-meta">
-        ${escapeHtml(user?.email || user?.name || 'Connected globally')}<br/>
-        Root: <span class="mono">/${escapeHtml(storage.rootFolderName || 'Bills')}</span>
+      <div class="account-mini-sub">
+        @${escapeHtml(currentUser.username)}${isAdmin && driveAccount?.email ? `<br/>${escapeHtml(driveAccount.email)}` : ''}
       </div>
-      ${storage.rootFolderId ? `<a class="storage-action-btn" style="display:block;text-align:center;text-decoration:none;" href="https://drive.google.com/drive/folders/${encodeURIComponent(storage.rootFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+      ${isAdmin && storage.rootFolderId ? `<a class="storage-action-btn" style="display:block;text-align:center;text-decoration:none;margin-top:0;margin-bottom:6px;" href="https://drive.google.com/drive/folders/${encodeURIComponent(storage.rootFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+      <button class="storage-action-btn" id="sidebarSignOutBtn" type="button" style="margin-top:0;">Sign Out</button>
     `;
+    document.getElementById('sidebarSignOutBtn')?.addEventListener('click', handleSignOut);
   } else {
     card.innerHTML = `
       <div class="storage-status-row">
@@ -823,6 +1043,10 @@ function updateChrome() {
 }
 
 function navigateTo(view) {
+  if (view === 'users' && !storage.isAdmin()) {
+    showToast('Admin access required to manage users.', 'info');
+    return;
+  }
   state.view = view;
   updateChrome();
   renderCurrentView();
@@ -836,13 +1060,14 @@ function renderBillRowHtml(bill) {
   const enteredDate = getBillEnteredDate(bill);
   const dueInfo = bill.dueDate || bill.paid ? getDueStatusInfo(bill.dueDate, Boolean(bill.paid)) : null;
   const shortDueDate = bill.dueDate ? formatShortDate(bill.dueDate) : 'Paid';
+  const isAdmin = storage.isAdmin();
 
   let dueColHtml = `<span class="due-none">—</span>`;
   if (dueInfo) {
     dueColHtml = `
       <div class="due-badge-wrap">
         <span class="due-badge ${dueInfo.cls} tabular" title="Due Date">${dueInfo.icon} ${escapeHtml(shortDueDate)}${dueInfo.sub && shortDueDate !== dueInfo.sub ? ` · ${escapeHtml(dueInfo.sub)}` : ''}</span>
-        ${!bill.paid && bill.dueDate ? `<button class="btn btn-sm row-paid-btn" data-row-mark-paid="${escapeHtml(bill.id)}" type="button" title="Mark as Paid">✓ Paid</button>` : ''}
+        ${isAdmin && !bill.paid && bill.dueDate ? `<button class="btn btn-sm row-paid-btn" data-row-mark-paid="${escapeHtml(bill.id)}" type="button" title="Mark as Paid">✓ Paid</button>` : ''}
       </div>
     `;
   }
@@ -882,9 +1107,19 @@ function checkGate(container) {
     container.innerHTML = renderLoadingCardHtml();
     return true;
   }
-  if (storage.pinRequired && !storage.pinUnlocked) {
-    container.innerHTML = renderPinGateHtml();
-    bindPinGate(container);
+  if (!storage.configured) {
+    container.innerHTML = renderGlobalSetupCardHtml();
+    bindGlobalSetupCard(container);
+    return true;
+  }
+  if (storage.needsSetup) {
+    container.innerHTML = renderFirstAdminSetupHtml();
+    bindFirstAdminSetup(container);
+    return true;
+  }
+  if (!storage.isAuthenticated()) {
+    container.innerHTML = renderLoginGateHtml();
+    bindLoginGate(container);
     return true;
   }
   if (!storage.isDriveConnected()) {
@@ -976,16 +1211,18 @@ function renderOverview(container) {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button class="btn btn-sm" id="overviewViewAllBtn" type="button">View All →</button>
-          <button class="btn btn-sm btn-primary" id="overviewScanBillBtn" type="button">📷 Scan Bill</button>
+          ${storage.isAdmin() ? `<button class="btn btn-sm btn-primary" id="overviewScanBillBtn" type="button">📷 Scan Bill</button>` : ''}
         </div>
       </div>
       ${recentBills.length > 0
         ? `<div class="bill-list">${recentBills.map(renderBillRowHtml).join('')}</div>`
         : `<div class="empty-state">
-            <div class="empty-icon">📷</div>
-            <div class="empty-title">Snap your first bill</div>
-            <p>Click below to capture or pick a bill image — BillVault will auto-detect the vendor, date, and amount and store it in Google Drive.</p>
-            <button class="btn btn-primary" id="emptyScanBillBtn" type="button">📷 Scan &amp; Auto-Fill Bill</button>
+            <div class="empty-icon">${storage.isAdmin() ? '📷' : '🧾'}</div>
+            <div class="empty-title">${storage.isAdmin() ? 'Snap your first bill' : 'No bills uploaded yet'}</div>
+            <p>${storage.isAdmin()
+              ? 'Click below to capture or pick a bill image — BillVault will auto-detect the vendor, date, and amount and store it in Google Drive.'
+              : 'Bills uploaded by an Admin will appear here automatically for you to browse and download.'}</p>
+            ${storage.isAdmin() ? `<button class="btn btn-primary" id="emptyScanBillBtn" type="button">📷 Scan &amp; Auto-Fill Bill</button>` : ''}
           </div>`}
     </section>
   `;
@@ -1143,8 +1380,10 @@ function renderDateFolders(container) {
     : `<div class="empty-state card">
         <div class="empty-icon">📂</div>
         <div class="empty-title">No bills stored in this folder yet</div>
-        <p>Scan a bill image to automatically create its date folder in Google Drive.</p>
-        <button class="btn btn-primary" id="folderEmptyScanBtn" type="button">📷 Scan Bill</button>
+        <p>${storage.isAdmin()
+          ? 'Scan a bill image to automatically create its date folder in Google Drive.'
+          : 'No bills have been uploaded for this date yet.'}</p>
+        ${storage.isAdmin() ? `<button class="btn btn-primary" id="folderEmptyScanBtn" type="button">📷 Scan Bill</button>` : ''}
       </div>`;
 
   const crumbs = [
@@ -1183,8 +1422,8 @@ function renderDateFolders(container) {
             <span class="tabular" style="font-size:13px;font-weight:700;color:var(--text-secondary);">
               ${filtered.length} bill${filtered.length === 1 ? '' : 's'} · ${escapeHtml(formatMoney(filteredTotal, currency))}
             </span>
-            ${activeFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
-            <button class="btn btn-sm btn-primary" id="folderAddBillBtn" type="button">📷 Scan / Add Bill</button>
+            ${storage.isAdmin() && activeFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+            ${storage.isAdmin() ? `<button class="btn btn-sm btn-primary" id="folderAddBillBtn" type="button">📷 Scan / Add Bill</button>` : ''}
           </div>
         </div>
         ${groupsHtml}
@@ -1513,8 +1752,10 @@ function renderFirmsExplorer(container) {
     : `<div class="empty-state card">
         <div class="empty-icon">🏢</div>
         <div class="empty-title">No bills in this firm folder yet</div>
-        <p>Scan any bill — Gemini 3 AI will automatically read the Billed Firm ("Bill To") and create its firm &amp; date folders in Google Drive.</p>
-        <button class="btn btn-primary" id="firmEmptyScanBtn" type="button">📷 Scan &amp; Auto-Detect Firm</button>
+        <p>${storage.isAdmin()
+          ? 'Scan any bill — Gemini 3 AI will automatically read the Billed Firm ("Bill To") and create its firm &amp; date folders in Google Drive.'
+          : 'No bills have been uploaded for this firm yet.'}</p>
+        ${storage.isAdmin() ? `<button class="btn btn-primary" id="firmEmptyScanBtn" type="button">📷 Scan &amp; Auto-Detect Firm</button>` : ''}
       </div>`;
 
   const crumbs = [
@@ -1553,8 +1794,8 @@ function renderFirmsExplorer(container) {
             <span class="tabular" style="font-size:13px;font-weight:700;color:var(--text-secondary);">
               ${filtered.length} bill${filtered.length === 1 ? '' : 's'} · ${escapeHtml(formatMoney(filteredTotal, currency))}
             </span>
-            ${activeDriveFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeDriveFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
-            <button class="btn btn-sm btn-primary" id="firmAddBillBtn" type="button">📷 Scan / Add Bill</button>
+            ${storage.isAdmin() && activeDriveFolderId ? `<a class="btn btn-sm" href="https://drive.google.com/drive/folders/${encodeURIComponent(activeDriveFolderId)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+            ${storage.isAdmin() ? `<button class="btn btn-sm btn-primary" id="firmAddBillBtn" type="button">📷 Scan / Add Bill</button>` : ''}
           </div>
         </div>
         ${groupsHtml}
@@ -1830,7 +2071,9 @@ function renderAllBills(container) {
         : `<div class="empty-state card">
             <div class="empty-icon">🔍</div>
             <div class="empty-title">${storage.bills.length === 0 ? 'No bills stored yet' : 'No matching bills found'}</div>
-            <p>${storage.bills.length === 0 ? 'Scan your first bill image to upload it into Google Drive.' : 'Try clearing your search or category filter.'}</p>
+            <p>${storage.bills.length === 0
+              ? (storage.isAdmin() ? 'Scan your first bill image to upload it into Google Drive.' : 'Bills uploaded by an Admin will appear here.')
+              : 'Try clearing your search or category filter.'}</p>
           </div>`}
     </div>
   `;
@@ -1886,16 +2129,331 @@ function renderAllBills(container) {
   bindBillRowClicks(container);
 }
 
-// ---------- VIEW 4: Settings ----------
+// ---------- VIEW 4: Users & Roles Management (Admin Only) ----------
+function formatLastLogin(isoStr) {
+  if (!isoStr) return 'Never signed in';
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return 'Recently';
+  try {
+    return d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+  } catch {
+    return isoStr.slice(0, 16).replace('T', ' ');
+  }
+}
+
+function openUserEditModal(user) {
+  if (!storage.isAdmin() || !user) return;
+  state.editingUser = user;
+  const me = storage.getCurrentUser();
+  const isSelf = me && me.id === user.id;
+
+  document.getElementById('userEditModalTitle').textContent = `Edit ${user.displayName}`;
+  document.getElementById('userEditUsernameSub').textContent = `@${user.username}${isSelf ? ' (Your Account)' : ''}`;
+  document.getElementById('editUserIdInput').value = user.id;
+  document.getElementById('editUserDisplayNameInput').value = user.displayName || user.username;
+  document.getElementById('editUserRoleSelect').value = user.role === 'admin' ? 'admin' : 'user';
+  document.getElementById('editUserRoleSelect').disabled = Boolean(isSelf);
+  document.getElementById('editUserActiveInput').checked = user.active !== false;
+  document.getElementById('editUserActiveInput').disabled = Boolean(isSelf);
+  document.getElementById('editUserPasswordInput').value = '';
+  document.getElementById('saveUserEditBtn').disabled = false;
+  document.getElementById('saveUserEditBtn').textContent = 'Save Changes';
+  document.getElementById('userEditModal').classList.add('open');
+}
+
+function closeUserEditModal() {
+  state.editingUser = null;
+  document.getElementById('userEditModal')?.classList.remove('open');
+}
+
+async function handleUserEditSubmit(e) {
+  e.preventDefault();
+  if (!storage.isAdmin() || !state.editingUser) return;
+  const saveBtn = document.getElementById('saveUserEditBtn');
+  const id = document.getElementById('editUserIdInput').value;
+  const displayName = document.getElementById('editUserDisplayNameInput').value.trim();
+  const role = document.getElementById('editUserRoleSelect').value;
+  const active = document.getElementById('editUserActiveInput').checked;
+  const password = document.getElementById('editUserPasswordInput').value;
+
+  saveBtn.disabled = true;
+  saveBtn.textContent = 'Saving...';
+
+  try {
+    const me = storage.getCurrentUser();
+    const isSelf = me && me.id === id;
+    const payload = { id, displayName };
+    if (!isSelf) {
+      payload.role = role;
+      payload.active = active;
+    }
+    if (password) payload.password = password;
+
+    const updated = await storage.updateUser(payload);
+    closeUserEditModal();
+    updateChrome();
+    renderCurrentView();
+    showToast(`Updated "${updated.displayName}" (@${updated.username}).`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Could not update user.', 'error');
+    saveBtn.disabled = false;
+    saveBtn.textContent = 'Save Changes';
+  }
+}
+
+function renderUsers(container) {
+  if (checkGate(container)) return;
+  if (!storage.isAdmin()) {
+    navigateTo('overview');
+    return;
+  }
+
+  if (!state.usersLoaded && !state.usersLoading) {
+    state.usersLoading = true;
+    container.innerHTML = `
+      <div class="card" style="max-width:440px;margin:36px auto;text-align:center;padding:34px 22px;">
+        <div style="display:inline-flex;align-items:center;gap:10px;font-weight:600;color:var(--text-secondary);">
+          <span class="spinner"></span>
+          Loading user accounts...
+        </div>
+      </div>
+    `;
+    storage.loadUsers({ forceRefresh: true })
+      .then(() => {
+        state.usersLoaded = true;
+        state.usersLoading = false;
+        updateChrome();
+        if (state.view === 'users') renderUsers(container);
+      })
+      .catch((err) => {
+        state.usersLoading = false;
+        showToast(err.message || 'Could not load users.', 'error');
+        if (state.view === 'users') {
+          container.innerHTML = `
+            <div class="card" style="max-width:480px;margin:32px auto;text-align:center;padding:28px;">
+              <p style="color:var(--danger);margin-top:0;">${escapeHtml(err.message || 'Failed to load users.')}</p>
+              <button class="btn btn-primary" id="retryLoadUsersBtn" type="button">Retry</button>
+            </div>
+          `;
+          container.querySelector('#retryLoadUsersBtn')?.addEventListener('click', () => renderUsers(container));
+        }
+      });
+    return;
+  }
+
+  const users = storage.users || [];
+  const me = storage.getCurrentUser();
+  const adminCount = users.filter(u => u.role === 'admin' && u.active !== false).length;
+  const viewerCount = users.filter(u => u.role !== 'admin' && u.active !== false).length;
+  const disabledCount = users.filter(u => u.active === false).length;
+
+  container.innerHTML = `
+    <div class="kpi-grid" style="grid-template-columns:repeat(auto-fit,minmax(160px,1fr));">
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Total Accounts</span><span>👥</span></div>
+        <div class="kpi-value tabular">${users.length}</div>
+        <div class="kpi-sub">${disabledCount > 0 ? `${disabledCount} disabled` : 'All accounts active'}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>Admins</span><span>🛡️</span></div>
+        <div class="kpi-value tabular">${adminCount}</div>
+        <div class="kpi-sub">Can add, edit &amp; delete bills</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label"><span>View-Only Users</span><span>👁️</span></div>
+        <div class="kpi-value tabular">${viewerCount}</div>
+        <div class="kpi-sub">Can view bills &amp; download receipts</div>
+      </div>
+    </div>
+
+    <div class="users-layout">
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Add New User</h2>
+            <div class="card-subtitle">Create a login for staff, doctor, or accountant</div>
+          </div>
+        </div>
+        <form id="createUserForm" style="display:flex;flex-direction:column;gap:12px;">
+          <div class="form-field">
+            <label class="form-label" for="newUserDisplayName">Display Name *</label>
+            <input class="input" type="text" id="newUserDisplayName" placeholder="e.g. Front Desk / Dr. Sharma" maxlength="64" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="newUserUsername">Username *</label>
+            <input class="input" type="text" id="newUserUsername" placeholder="e.g. staff1" autocomplete="off" autocapitalize="none" spellcheck="false" minlength="2" maxlength="32" required />
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="newUserPassword">Password * (min 4 characters)</label>
+            <div class="password-wrap">
+              <input class="input" type="password" id="newUserPassword" placeholder="Set initial password" autocomplete="new-password" minlength="4" maxlength="128" required />
+              <button class="password-toggle-btn" type="button" data-toggle-pwd="newUserPassword" aria-label="Show password">👁️</button>
+            </div>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="newUserRole">Role &amp; Permissions *</label>
+            <select class="select" id="newUserRole">
+              <option value="user" selected>👁️ User — View Bills Only</option>
+              <option value="admin">🛡️ Admin — Add, Edit, Delete Bills &amp; Manage Users</option>
+            </select>
+          </div>
+          <button class="btn btn-primary" id="createUserSubmitBtn" type="submit" style="margin-top:4px;">+ Create Account</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Active &amp; Team Accounts</h2>
+            <div class="card-subtitle">Changes apply immediately across all devices</div>
+          </div>
+          <button class="btn btn-sm" id="refreshUsersBtn" type="button">🔄 Refresh</button>
+        </div>
+
+        <div class="user-directory-list">
+          ${users.map(u => {
+            const isSelf = me && me.id === u.id;
+            const isUAdmin = u.role === 'admin';
+            const isActive = u.active !== false;
+            const initial = (u.displayName || u.username || '?').trim().charAt(0).toUpperCase();
+            return `
+              <div class="user-card-row ${isActive ? '' : 'is-disabled'}">
+                <div class="user-card-left">
+                  <div class="user-avatar ${isUAdmin ? '' : 'viewer'}">${escapeHtml(initial)}</div>
+                  <div class="user-info">
+                    <div class="user-name-line">
+                      <span class="user-display-name">${escapeHtml(u.displayName || u.username)}</span>
+                      ${isSelf ? `<span class="firm-badge" style="font-size:10.5px;">You</span>` : ''}
+                      <span class="role-pill ${isUAdmin ? 'admin' : 'user'}">${isUAdmin ? '🛡️ Admin' : '👁️ View Only'}</span>
+                      <span class="status-pill ${isActive ? 'active' : 'disabled'}">${isActive ? 'Active' : 'Disabled'}</span>
+                    </div>
+                    <div class="user-meta-line">
+                      <span class="mono">@${escapeHtml(u.username)}</span>
+                      <span>·</span>
+                      <span>Last login: ${escapeHtml(formatLastLogin(u.lastLoginAt))}</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="user-actions-bar">
+                  <button class="btn btn-sm" data-edit-user="${escapeHtml(u.id)}" type="button">Edit / Password</button>
+                  ${!isSelf ? `
+                    <button class="btn btn-sm" data-toggle-user-active="${escapeHtml(u.id)}" type="button">${isActive ? 'Disable' : 'Enable'}</button>
+                    <button class="btn btn-sm btn-danger" data-delete-user="${escapeHtml(u.id)}" type="button">Delete</button>
+                  ` : ''}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </section>
+    </div>
+  `;
+
+  bindPasswordToggles(container);
+
+  container.querySelector('#refreshUsersBtn')?.addEventListener('click', async () => {
+    try {
+      await storage.loadUsers({ forceRefresh: true });
+      updateChrome();
+      renderUsers(container);
+      showToast('Refreshed user directory.', 'info');
+    } catch (err) {
+      showToast(err.message || 'Could not refresh users.', 'error');
+    }
+  });
+
+  container.querySelector('#createUserForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = container.querySelector('#createUserSubmitBtn');
+    const displayName = container.querySelector('#newUserDisplayName')?.value.trim() || '';
+    const username = container.querySelector('#newUserUsername')?.value.trim() || '';
+    const password = container.querySelector('#newUserPassword')?.value || '';
+    const role = container.querySelector('#newUserRole')?.value || 'user';
+
+    btn.disabled = true;
+    btn.textContent = 'Creating...';
+    try {
+      const created = await storage.createUser({ displayName, username, password, role });
+      updateChrome();
+      renderUsers(container);
+      showToast(`Created ${created.role === 'admin' ? 'Admin' : 'View-Only'} user "@${created.username}"!`, 'success');
+    } catch (err) {
+      showToast(err.message || 'Could not create user.', 'error');
+      btn.disabled = false;
+      btn.textContent = '+ Create Account';
+    }
+  });
+
+  container.querySelectorAll('[data-edit-user]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const u = storage.users.find(x => x.id === btn.getAttribute('data-edit-user'));
+      if (u) openUserEditModal(u);
+    });
+  });
+
+  container.querySelectorAll('[data-toggle-user-active]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const u = storage.users.find(x => x.id === btn.getAttribute('data-toggle-user-active'));
+      if (!u) return;
+      const nextActive = u.active === false;
+      btn.disabled = true;
+      try {
+        await storage.updateUser({ id: u.id, active: nextActive });
+        updateChrome();
+        renderUsers(container);
+        showToast(nextActive ? `Re-enabled "@${u.username}".` : `Disabled "@${u.username}" and signed them out.`, 'info');
+      } catch (err) {
+        showToast(err.message || 'Could not update account status.', 'error');
+        btn.disabled = false;
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-delete-user]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const u = storage.users.find(x => x.id === btn.getAttribute('data-delete-user'));
+      if (!u) return;
+      if (!confirm(`Permanently delete user "${u.displayName}" (@${u.username})? They will be signed out immediately.`)) return;
+      btn.disabled = true;
+      try {
+        await storage.deleteUser(u.id);
+        updateChrome();
+        renderUsers(container);
+        showToast(`Deleted user "@${u.username}".`, 'info');
+      } catch (err) {
+        showToast(err.message || 'Could not delete user.', 'error');
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+// ---------- VIEW 5: Settings ----------
 function renderSettings(container) {
-  if (storage.pinRequired && !storage.pinUnlocked) {
-    container.innerHTML = renderPinGateHtml();
-    bindPinGate(container);
+  if (state.loading) {
+    container.innerHTML = renderLoadingCardHtml();
+    return;
+  }
+  if (!storage.configured) {
+    container.innerHTML = renderGlobalSetupCardHtml();
+    bindGlobalSetupCard(container);
+    return;
+  }
+  if (storage.needsSetup) {
+    container.innerHTML = renderFirstAdminSetupHtml();
+    bindFirstAdminSetup(container);
+    return;
+  }
+  if (!storage.isAuthenticated()) {
+    container.innerHTML = renderLoginGateHtml();
+    bindLoginGate(container);
     return;
   }
 
   const isDrive = storage.isDriveConnected();
-  const user = storage.getUser();
+  const isAdmin = storage.isAdmin();
+  const currentUser = storage.getCurrentUser();
+  const driveAccount = storage.getUser();
 
   container.innerHTML = `
     <div class="settings-grid">
@@ -1903,31 +2461,38 @@ function renderSettings(container) {
         <section class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Global Google Drive Status</h2>
-              <div class="card-subtitle">Managed centrally via Vercel Environment Variables for all devices</div>
+              <h2 class="card-title">My Account &amp; Security</h2>
+              <div class="card-subtitle">Signed in as <strong>${escapeHtml(currentUser?.displayName || '')}</strong> (<span class="mono">@${escapeHtml(currentUser?.username || '')}</span>)</div>
             </div>
-            <span class="pill-badge ${isDrive ? 'drive' : 'local'}">
-              <span class="status-dot ${isDrive ? 'drive' : 'local'}"></span>
-              ${isDrive ? 'Connected Globally' : 'Setup Needed'}
+            <span class="role-pill ${isAdmin ? 'admin' : 'user'}">
+              ${isAdmin ? '🛡️ Admin' : '👁️ View Only'}
             </span>
           </div>
 
-          ${isDrive ? `
-            <div style="padding:12px 14px;border-radius:10px;background:var(--primary-light);border:1px solid var(--primary-border);margin-bottom:16px;font-size:13.5px;line-height:1.55;">
-              <div><strong>Global Account:</strong> ${escapeHtml(user?.name || 'Google Drive')} ${user?.email ? `(${escapeHtml(user.email)})` : ''}</div>
-              <div><strong>Folder format:</strong> <span class="mono">${escapeHtml(storage.rootFolderName)}/&lt;Billed Firm&gt;/YYYY/MM-Month/YYYY-MM-DD/</span></div>
-              <div><strong>Multi-Device Access:</strong> Automatic — new devices connect instantly with zero Google login.</div>
+          <div style="padding:11px 13px;border-radius:10px;background:var(--surface-subtle);font-size:13px;line-height:1.5;margin-bottom:14px;color:var(--text-secondary);">
+            ${isAdmin
+              ? '<strong>Admin Permissions:</strong> You can scan/add bills, edit bills, mark paid/unpaid, delete bills, configure Drive/AI, and manage users.'
+              : '<strong>View-Only Permissions:</strong> You can browse all bills, preview/download receipts, export CSV, and turn on push notifications. Contact an Admin to add, edit, or delete bills.'}
+          </div>
+
+          <form id="changeOwnPasswordForm" class="form-grid" style="margin-bottom:14px;">
+            <div class="form-field full">
+              <label class="form-label" for="ownCurrentPassword">Current Password</label>
+              <input class="input" type="password" id="ownCurrentPassword" autocomplete="current-password" required />
             </div>
-            <div style="display:flex;gap:10px;flex-wrap:wrap;">
-              ${storage.rootFolderId ? `<a class="btn btn-primary" href="https://drive.google.com/drive/folders/${encodeURIComponent(storage.rootFolderId)}" target="_blank" rel="noopener">Open Bills Folder in Drive ↗</a>` : ''}
-              <button class="btn" id="rebuildIndexBtn" type="button">🔄 Rebuild Drive Index</button>
+            <div class="form-field">
+              <label class="form-label" for="ownNewPassword">New Password (min 4 chars)</label>
+              <input class="input" type="password" id="ownNewPassword" minlength="4" maxlength="128" autocomplete="new-password" required />
             </div>
-          ` : `
-            <p style="font-size:13.5px;color:var(--text-secondary);margin-top:0;">
-              Add <code>GOOGLE_CLIENT_ID</code>, <code>GOOGLE_CLIENT_SECRET</code>, and <code>GOOGLE_REFRESH_TOKEN</code> in Vercel Environment Variables once so every device connects automatically.
-            </p>
-            <a class="btn btn-primary" href="/api/auth/start">🔑 Generate Global Refresh Token →</a>
-          `}
+            <div class="form-field">
+              <label class="form-label" for="ownConfirmPassword">Confirm New Password</label>
+              <input class="input" type="password" id="ownConfirmPassword" minlength="4" maxlength="128" autocomplete="new-password" required />
+            </div>
+            <div class="form-field full" style="display:flex;gap:10px;flex-wrap:wrap;">
+              <button class="btn btn-primary" id="changeOwnPwdBtn" type="submit">Update My Password</button>
+              <button class="btn btn-danger" id="settingsSignOutBtn" type="button" style="margin-left:auto;">Sign Out</button>
+            </div>
+          </form>
 
           <div class="upload-progress-bar" id="settingsProgress">
             <span class="spinner"></span>
@@ -1935,11 +2500,27 @@ function renderSettings(container) {
           </div>
         </section>
 
+        ${isAdmin ? `
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Users &amp; Role Access</h2>
+                <div class="card-subtitle">Add or remove Admin &amp; View-Only User logins</div>
+              </div>
+              <span class="nav-badge" style="font-size:12px;">${storage.userCount || storage.users.length || '—'} user(s)</span>
+            </div>
+            <p style="font-size:13.5px;color:var(--text-secondary);margin-top:0;">
+              Create accounts for team members who should only <strong>view bills</strong>, or grant <strong>Admin</strong> access to add and delete bills.
+            </p>
+            <button class="btn btn-primary" id="settingsOpenUsersBtn" type="button">👥 Manage Users &amp; Roles →</button>
+          </section>
+        ` : ''}
+
         <section class="card">
           <div class="card-header">
             <div>
-              <h2 class="card-title">Smart Bill Scanner &amp; Preferences</h2>
-              <div class="card-subtitle">Auto-detection, currency, appearance, and app installation</div>
+              <h2 class="card-title">${isAdmin ? 'Smart Bill Scanner &amp; Preferences' : 'Display Preferences'}</h2>
+              <div class="card-subtitle">Currency, appearance, and app installation</div>
             </div>
           </div>
 
@@ -1957,15 +2538,17 @@ function renderSettings(container) {
                 <option value="dark" ${state.settings.theme === 'dark' ? 'selected' : ''}>Dark</option>
               </select>
             </div>
-            <div class="form-field full">
-              <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13.5px;padding:8px 10px;border-radius:8px;background:var(--surface-subtle);">
-                <input type="checkbox" id="prefAutoUploadCheck" ${state.settings.autoUploadAfterScan ? 'checked' : ''} style="width:17px;height:17px;accent-color:var(--primary);" />
-                <span>
-                  <strong>Zero-Tap Auto-Upload after Scan</strong>
-                  <span style="display:block;font-size:12px;color:var(--text-muted);">Automatically upload scanned bills to Google Drive as soon as details are detected</span>
-                </span>
-              </label>
-            </div>
+            ${isAdmin ? `
+              <div class="form-field full">
+                <label style="display:flex;align-items:center;gap:10px;cursor:pointer;font-size:13.5px;padding:8px 10px;border-radius:8px;background:var(--surface-subtle);">
+                  <input type="checkbox" id="prefAutoUploadCheck" ${state.settings.autoUploadAfterScan ? 'checked' : ''} style="width:17px;height:17px;accent-color:var(--primary);" />
+                  <span>
+                    <strong>Zero-Tap Auto-Upload after Scan</strong>
+                    <span style="display:block;font-size:12px;color:var(--text-muted);">Automatically upload scanned bills to Google Drive as soon as details are detected</span>
+                  </span>
+                </label>
+              </div>
+            ` : ''}
           </div>
 
           ${state.deferredInstallPrompt ? `
@@ -1976,46 +2559,8 @@ function renderSettings(container) {
         </section>
       </div>
 
-      ${!isDrive ? renderGlobalSetupCardHtml() : `
+      <div style="display:flex;flex-direction:column;gap:18px;">
         <section class="card">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">Gemini 3 AI Bill Vision (Global)</h2>
-              <div class="card-subtitle">High-accuracy accountant-grade invoice &amp; receipt reader</div>
-            </div>
-            <span class="pill-badge ${storage.aiVisionConfigured ? 'drive' : 'local'}">
-              <span class="status-dot ${storage.aiVisionConfigured ? 'drive' : 'local'}"></span>
-              ${storage.aiVisionConfigured ? `Active (${escapeHtml(storage.aiModel || 'Gemini 3')})` : 'Key Needed'}
-            </span>
-          </div>
-          <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.55;margin-top:0;">
-            ${storage.aiVisionConfigured
-              ? '<strong>Gemini 3 AI Vision is active globally across all devices!</strong> Low-accuracy browser OCR has been completely removed.'
-              : 'Paste your free Gemini API key once below (from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">aistudio.google.com/apikey</a>). It saves privately inside your Google Drive and activates AI Vision globally on every device immediately — <strong>no Vercel redeploy needed!</strong>'}
-          </p>
-
-          <div class="form-grid">
-            <div class="form-field full">
-              <label class="form-label" for="settingsGeminiKeyInput">Global Gemini API Key ${storage.aiVisionConfigured ? '(leave blank to keep existing key, or paste new key)' : '*'}</label>
-              <input class="input mono" type="password" id="settingsGeminiKeyInput" placeholder="AIzaSy..." />
-            </div>
-            <div class="form-field full">
-              <label class="form-label" for="settingsAiPrecisionSelect">AI Vision Model Tier</label>
-              <select class="select" id="settingsAiPrecisionSelect">
-                <option value="high" ${storage.aiPrecisionMode !== 'pro' ? 'selected' : ''}>⚡ Gemini 3.8 Flash (Recommended — Fast Frontier Vision)</option>
-                <option value="pro" ${storage.aiPrecisionMode === 'pro' ? 'selected' : ''}>🧠 Gemini 3.1 Pro (Maximum Deep Reasoning for Complex/Handwritten Bills)</option>
-              </select>
-            </div>
-          </div>
-
-          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
-            <button class="btn btn-primary" id="saveGlobalAiConfigBtn" type="button">
-              ${storage.aiVisionConfigured ? 'Update Global AI Settings' : 'Verify & Activate AI Vision Globally'}
-            </button>
-          </div>
-        </section>
-
-        <section class="card" style="margin-top:18px;">
           <div class="card-header">
             <div>
               <h2 class="card-title">Due-Bill Push Notifications</h2>
@@ -2037,11 +2582,71 @@ function renderSettings(container) {
             <button class="btn" id="settingsTestPushBtn" type="button">🔊 Test Push &amp; Alert Chime</button>
           </div>
         </section>
-      `}
+
+        ${isAdmin ? `
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Global Google Drive Status</h2>
+                <div class="card-subtitle">Admin-only Drive storage &amp; index management</div>
+              </div>
+              <span class="pill-badge ${isDrive ? 'drive' : 'local'}">
+                <span class="status-dot ${isDrive ? 'drive' : 'local'}"></span>
+                ${isDrive ? 'Connected Globally' : 'Setup Needed'}
+              </span>
+            </div>
+
+            <div style="padding:12px 14px;border-radius:10px;background:var(--primary-light);border:1px solid var(--primary-border);margin-bottom:16px;font-size:13.5px;line-height:1.55;">
+              <div><strong>Global Account:</strong> ${escapeHtml(driveAccount?.name || 'Google Drive')} ${driveAccount?.email ? `(${escapeHtml(driveAccount.email)})` : ''}</div>
+              <div><strong>Folder format:</strong> <span class="mono">${escapeHtml(storage.rootFolderName)}/&lt;Billed Firm&gt;/YYYY/MM-Month/YYYY-MM-DD/</span></div>
+            </div>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              ${storage.rootFolderId ? `<a class="btn btn-primary" href="https://drive.google.com/drive/folders/${encodeURIComponent(storage.rootFolderId)}" target="_blank" rel="noopener">Open Bills Folder in Drive ↗</a>` : ''}
+              <button class="btn" id="rebuildIndexBtn" type="button">🔄 Rebuild Drive Index</button>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Gemini 3 AI Bill Vision (Global)</h2>
+                <div class="card-subtitle">High-accuracy accountant-grade invoice &amp; receipt reader</div>
+              </div>
+              <span class="pill-badge ${storage.aiVisionConfigured ? 'drive' : 'local'}">
+                <span class="status-dot ${storage.aiVisionConfigured ? 'drive' : 'local'}"></span>
+                ${storage.aiVisionConfigured ? `Active (${escapeHtml(storage.aiModel || 'Gemini 3')})` : 'Key Needed'}
+              </span>
+            </div>
+            <p style="font-size:13.5px;color:var(--text-secondary);line-height:1.55;margin-top:0;">
+              ${storage.aiVisionConfigured
+                ? '<strong>Gemini 3 AI Vision is active globally across all Admin devices!</strong>'
+                : 'Paste your free Gemini API key once below (from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--primary);font-weight:600;">aistudio.google.com/apikey</a>). It saves privately inside your Google Drive — <strong>no Vercel redeploy needed!</strong>'}
+            </p>
+
+            <div class="form-grid">
+              <div class="form-field full">
+                <label class="form-label" for="settingsGeminiKeyInput">Global Gemini API Key ${storage.aiVisionConfigured ? '(leave blank to keep existing key, or paste new key)' : '*'}</label>
+                <input class="input mono" type="password" id="settingsGeminiKeyInput" placeholder="AIzaSy..." />
+              </div>
+              <div class="form-field full">
+                <label class="form-label" for="settingsAiPrecisionSelect">AI Vision Model Tier</label>
+                <select class="select" id="settingsAiPrecisionSelect">
+                  <option value="high" ${storage.aiPrecisionMode !== 'pro' ? 'selected' : ''}>⚡ Gemini 3.8 Flash (Recommended — Fast Frontier Vision)</option>
+                  <option value="pro" ${storage.aiPrecisionMode === 'pro' ? 'selected' : ''}>🧠 Gemini 3.1 Pro (Maximum Deep Reasoning for Complex/Handwritten Bills)</option>
+                </select>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:14px;">
+              <button class="btn btn-primary" id="saveGlobalAiConfigBtn" type="button">
+                ${storage.aiVisionConfigured ? 'Update Global AI Settings' : 'Verify & Activate AI Vision Globally'}
+              </button>
+            </div>
+          </section>
+        ` : ''}
+      </div>
     </div>
   `;
-
-  bindGlobalSetupCard(container);
 
   const setProgress = (visible, msg = '') => {
     const bar = document.getElementById('settingsProgress');
@@ -2049,6 +2654,35 @@ function renderSettings(container) {
     if (bar) bar.classList.toggle('visible', visible);
     if (txt) txt.textContent = msg;
   };
+
+  document.getElementById('settingsSignOutBtn')?.addEventListener('click', handleSignOut);
+  document.getElementById('settingsOpenUsersBtn')?.addEventListener('click', () => navigateTo('users'));
+
+  document.getElementById('changeOwnPasswordForm')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const curPwd = document.getElementById('ownCurrentPassword')?.value || '';
+    const newPwd = document.getElementById('ownNewPassword')?.value || '';
+    const confPwd = document.getElementById('ownConfirmPassword')?.value || '';
+    if (newPwd !== confPwd) {
+      showToast('New passwords do not match.', 'error');
+      return;
+    }
+    const btn = document.getElementById('changeOwnPwdBtn');
+    btn.disabled = true;
+    btn.textContent = 'Updating...';
+    try {
+      await storage.changeMyPassword({ currentPassword: curPwd, newPassword: newPwd });
+      document.getElementById('ownCurrentPassword').value = '';
+      document.getElementById('ownNewPassword').value = '';
+      document.getElementById('ownConfirmPassword').value = '';
+      showToast('Password updated! Any other devices were signed out for safety.', 'success');
+    } catch (err) {
+      showToast(err.message || 'Could not update password.', 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Update My Password';
+    }
+  });
 
   document.getElementById('rebuildIndexBtn')?.addEventListener('click', async () => {
     try {
@@ -2162,6 +2796,9 @@ function renderCurrentView() {
       break;
     case 'bills':
       renderAllBills(container);
+      break;
+    case 'users':
+      renderUsers(container);
       break;
     case 'settings':
       renderSettings(container);
@@ -2385,6 +3022,10 @@ function addFilesToForm(fileList, autoScan = true, fromQuickScan = false) {
 }
 
 function openBillFormModal(bill = null, defaultDate = null, defaultFirm = null) {
+  if (!storage.isAdmin()) {
+    showToast('Admin access required to add or edit bills.', 'info');
+    return;
+  }
   if (!storage.isDriveConnected()) {
     showToast('Finish the one-time global Google Drive setup first.', 'info');
     navigateTo('settings');
@@ -2434,6 +3075,10 @@ function closeBillFormModal() {
 
 async function handleBillFormSubmit(e) {
   e.preventDefault();
+  if (!storage.isAdmin()) {
+    showToast('Admin access required to save bills.', 'error');
+    return;
+  }
   const submitBtn = document.getElementById('submitBillBtn');
   const progressBar = document.getElementById('billSaveProgress');
   const progressText = document.getElementById('billSaveProgressText');
@@ -2494,8 +3139,9 @@ async function handleBillFormSubmit(e) {
 async function openBillDetailModal(bill) {
   revokePreviewUrls();
   const cat = getCategoryMeta(bill.category);
+  const isAdmin = storage.isAdmin();
   document.getElementById('detailModalTitle').textContent = bill.vendor;
-  document.getElementById('detailFolderSubtitle').textContent = `📁 ${bill.folderPath}`;
+  document.getElementById('detailFolderSubtitle').textContent = `📁 ${bill.folderPath}${bill.createdBy ? ` · Added by @${bill.createdBy}` : ''}`;
 
   const body = document.getElementById('billDetailBody');
   const footer = document.getElementById('billDetailFooter');
@@ -2556,26 +3202,31 @@ async function openBillDetailModal(bill) {
     `}
   `;
 
-  footer.innerHTML = `
-    <button class="btn btn-danger" id="detailDeleteBtn" type="button" style="margin-right:auto;">Delete</button>
-    ${bill.dueDate || bill.paid ? `<button class="btn ${bill.paid ? '' : 'btn-primary'}" id="detailTogglePaidBtn" type="button">${bill.paid ? '↩ Mark Unpaid' : '✅ Mark Paid'}</button>` : ''}
-    ${bill.folderId ? `<a class="btn" href="https://drive.google.com/drive/folders/${encodeURIComponent(bill.folderId)}" target="_blank" rel="noopener">Open Date Folder ↗</a>` : ''}
-    <button class="btn" id="detailEditBtn" type="button">Edit Bill</button>
-    <button class="btn btn-primary" id="detailCloseOkBtn" type="button">Done</button>
-  `;
+  footer.innerHTML = isAdmin
+    ? `
+      <button class="btn btn-danger" id="detailDeleteBtn" type="button" style="margin-right:auto;">Delete</button>
+      ${bill.dueDate || bill.paid ? `<button class="btn ${bill.paid ? '' : 'btn-primary'}" id="detailTogglePaidBtn" type="button">${bill.paid ? '↩ Mark Unpaid' : '✅ Mark Paid'}</button>` : ''}
+      ${bill.folderId ? `<a class="btn" href="https://drive.google.com/drive/folders/${encodeURIComponent(bill.folderId)}" target="_blank" rel="noopener">Open Date Folder ↗</a>` : ''}
+      <button class="btn" id="detailEditBtn" type="button">Edit Bill</button>
+      <button class="btn btn-primary" id="detailCloseOkBtn" type="button">Done</button>
+    `
+    : `
+      <span class="role-pill user" style="margin-right:auto;">👁️ View-Only Access</span>
+      <button class="btn btn-primary" id="detailCloseOkBtn" type="button">Done</button>
+    `;
 
   document.getElementById('billDetailModal').classList.add('open');
 
-  document.getElementById('detailCloseOkBtn').addEventListener('click', closeBillDetailModal);
+  document.getElementById('detailCloseOkBtn')?.addEventListener('click', closeBillDetailModal);
   document.getElementById('detailTogglePaidBtn')?.addEventListener('click', async () => {
     closeBillDetailModal();
     await handleQuickMarkPaid(bill.id, !bill.paid);
   });
-  document.getElementById('detailEditBtn').addEventListener('click', () => {
+  document.getElementById('detailEditBtn')?.addEventListener('click', () => {
     closeBillDetailModal();
     openBillFormModal(bill);
   });
-  document.getElementById('detailDeleteBtn').addEventListener('click', async (e) => {
+  document.getElementById('detailDeleteBtn')?.addEventListener('click', async (e) => {
     if (!confirm(`Delete bill "${bill.vendor}" (${bill.date})? Attached files will be moved to Google Drive Trash.`)) return;
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -2618,7 +3269,7 @@ async function openBillDetailModal(bill) {
         <span class="mono">${escapeHtml(f.name)} (${formatFileSize(f.size || blob.size)})</span>
         <div style="display:flex;gap:8px;">
           <a class="btn btn-sm" href="${url}" download="${escapeHtml(f.name)}">⬇ Download</a>
-          ${f.webViewLink ? `<a class="btn btn-sm" href="${escapeHtml(f.webViewLink)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
+          ${isAdmin && f.webViewLink ? `<a class="btn btn-sm" href="${escapeHtml(f.webViewLink)}" target="_blank" rel="noopener">Open in Drive ↗</a>` : ''}
         </div>
       `;
     } catch (err) {
@@ -2684,6 +3335,10 @@ function bindGlobalEvents() {
   document.getElementById('mobileScanBillBtn')?.addEventListener('click', triggerOneTapQuickScan);
 
   const handleQuickScanPicked = (e) => {
+    if (!storage.isAdmin()) {
+      e.target.value = '';
+      return;
+    }
     const files = e.target.files;
     if (!files || files.length === 0) return;
     openBillFormModal();
@@ -2740,17 +3395,30 @@ function bindGlobalEvents() {
     if (themeSel) themeSel.value = state.settings.theme;
   });
 
+  document.getElementById('topbarLogoutBtn')?.addEventListener('click', handleSignOut);
+  document.getElementById('topbarUsersBtn')?.addEventListener('click', () => navigateTo('users'));
+  document.getElementById('closeUserEditModalBtn')?.addEventListener('click', closeUserEditModal);
+  document.getElementById('cancelUserEditModalBtn')?.addEventListener('click', closeUserEditModal);
+  document.getElementById('userEditForm')?.addEventListener('submit', handleUserEditSubmit);
+  document.getElementById('userEditModal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'userEditModal') closeUserEditModal();
+  });
+
   document.getElementById('refreshBtn')?.addEventListener('click', async () => {
     if (state.syncing) return;
     try {
       state.syncing = true;
       updateChrome();
       await storage.loadBills({ forceRefresh: true });
+      if (state.view === 'users' && storage.isAdmin()) {
+        await storage.loadUsers({ forceRefresh: true });
+        state.usersLoaded = true;
+      }
       state.loading = false;
       state.syncing = false;
       updateChrome();
       renderCurrentView();
-      showToast('Synced latest bills from Google Drive.', 'info');
+      showToast('Synced latest data from Google Drive.', 'info');
     } catch (err) {
       state.loading = false;
       state.syncing = false;
@@ -2815,6 +3483,7 @@ function bindGlobalEvents() {
     if (e.key === 'Escape') {
       closeBillFormModal();
       closeBillDetailModal();
+      closeUserEditModal();
     }
   });
 

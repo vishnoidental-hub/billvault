@@ -10,6 +10,7 @@ const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const INDEX_FILENAME = 'bills-index.json';
 const AI_CONFIG_FILENAME = 'billvault-ai-config.json';
 const PUSH_CONFIG_FILENAME = 'billvault-push-config.json';
+const USERS_CONFIG_FILENAME = 'billvault-users.json';
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -501,7 +502,7 @@ async function discoverRootFiles(token, rootFolderName = 'Bills', { bypassCache 
 
   return singleFlight(cacheKey, async () => {
     const rootId = await ensureFolder(token, rootFolderName, 'root');
-    const q = `(name='${INDEX_FILENAME}' or name='${AI_CONFIG_FILENAME}' or name='${PUSH_CONFIG_FILENAME}') and '${escapeQuery(rootId)}' in parents and trashed=false`;
+    const q = `(name='${INDEX_FILENAME}' or name='${AI_CONFIG_FILENAME}' or name='${PUSH_CONFIG_FILENAME}' or name='${USERS_CONFIG_FILENAME}') and '${escapeQuery(rootId)}' in parents and trashed=false`;
     const searchRes = await driveFetch(
       token,
       `${DRIVE_API}/files?q=${encodeURIComponent(q)}&fields=files(id,name)&pageSize=10&spaces=drive`
@@ -519,7 +520,8 @@ async function discoverRootFiles(token, rootFolderName = 'Bills', { bypassCache 
       rootId,
       indexFileId: filesByName[INDEX_FILENAME] || null,
       aiConfigFileId: filesByName[AI_CONFIG_FILENAME] || null,
-      pushConfigFileId: filesByName[PUSH_CONFIG_FILENAME] || null
+      pushConfigFileId: filesByName[PUSH_CONFIG_FILENAME] || null,
+      usersConfigFileId: filesByName[USERS_CONFIG_FILENAME] || null
     };
     // Cache file IDs for 15 minutes (invalidated/updated whenever a file is created)
     cacheSet(cacheKey, result, 900, ['drive-meta']);
@@ -1035,5 +1037,129 @@ export async function savePushConfig(token, configObj, rootFolderName = 'Bills',
   }
 
   cacheSet(`push_config:${rootFolderName}`, { ...cleanObj, _fileId: savedId }, 600, ['push-config']);
+  return savedId;
+}
+
+// ---------- Users & Roles Config (Encrypted L2 Cache + Instant Write-Through) ----------
+export async function loadUsersConfig(token, rootFolderName = 'Bills', { bypassCache = false } = {}) {
+  const usersCacheKey = `users_config:${rootFolderName}`;
+  if (!bypassCache) {
+    const cached = await cacheGet(usersCacheKey);
+    if (cached && Array.isArray(cached.users)) {
+      return cached;
+    }
+  }
+
+  return singleFlight(bypassCache ? `${usersCacheKey}:fresh` : usersCacheKey, async () => {
+    const rootFiles = await discoverRootFiles(token, rootFolderName, { bypassCache });
+    if (!rootFiles.usersConfigFileId) {
+      const empty = { version: 1, updatedAt: null, users: [], _fileId: null };
+      cacheSet(usersCacheKey, empty, 60, ['users-config']);
+      return empty;
+    }
+
+    let dlRes = await driveFetch(token, `${DRIVE_API}/files/${rootFiles.usersConfigFileId}?alt=media`);
+    if (dlRes.status === 404 && !bypassCache) {
+      const refreshed = await discoverRootFiles(token, rootFolderName, { bypassCache: true });
+      if (!refreshed.usersConfigFileId) {
+        const empty = { version: 1, updatedAt: null, users: [], _fileId: null };
+        cacheSet(usersCacheKey, empty, 60, ['users-config']);
+        return empty;
+      }
+      rootFiles.usersConfigFileId = refreshed.usersConfigFileId;
+      dlRes = await driveFetch(token, `${DRIVE_API}/files/${rootFiles.usersConfigFileId}?alt=media`);
+    }
+
+    if (!dlRes.ok) {
+      throw new Error('Failed to read billvault-users.json from Google Drive.');
+    }
+
+    const parsed = await dlRes.json();
+    const users = Array.isArray(parsed?.users) ? parsed.users : [];
+    const result = {
+      version: parsed?.version || 1,
+      updatedAt: parsed?.updatedAt || null,
+      users,
+      _fileId: rootFiles.usersConfigFileId
+    };
+    cacheSet(usersCacheKey, result, 60, ['users-config']);
+    return result;
+  });
+}
+
+export async function saveUsersConfig(token, users, rootFolderName = 'Bills', existingFileId = null) {
+  const rootId = await ensureFolder(token, rootFolderName, 'root');
+  let fileId = existingFileId || null;
+  if (!fileId) {
+    const rootFiles = await discoverRootFiles(token, rootFolderName);
+    if (rootFiles.usersConfigFileId) fileId = rootFiles.usersConfigFileId;
+  }
+
+  const now = new Date().toISOString();
+  const cleanUsers = Array.isArray(users) ? users : [];
+  const payload = JSON.stringify({
+    version: 1,
+    updatedAt: now,
+    users: cleanUsers
+  });
+
+  let savedId = null;
+  if (fileId) {
+    const res = await driveFetch(
+      token,
+      `${DRIVE_UPLOAD_API}/files/${fileId}?uploadType=media&fields=id`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload
+      }
+    );
+    if (res.ok) savedId = fileId;
+  }
+
+  if (!savedId) {
+    const boundary = 'billvault_users_' + Date.now().toString(36);
+    const metadata = {
+      name: USERS_CONFIG_FILENAME,
+      mimeType: 'application/json',
+      parents: [rootId],
+      appProperties: { billVaultUsers: 'true' }
+    };
+    const multipartBody =
+      `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${JSON.stringify(metadata)}\r\n` +
+      `--${boundary}\r\n` +
+      `Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+      `${payload}\r\n` +
+      `--${boundary}--`;
+
+    const res = await driveFetch(
+      token,
+      `${DRIVE_UPLOAD_API}/files?uploadType=multipart&fields=id`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': `multipart/related; boundary=${boundary}` },
+        body: multipartBody
+      }
+    );
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(`Failed to save users config to Google Drive: ${txt}`);
+    }
+    const created = await res.json();
+    savedId = created.id;
+    updateCachedRootFileId(rootFolderName, 'usersConfigFileId', savedId, rootId);
+  }
+
+  // Write-through synchronously to L1 + L2 so revocations & role updates take effect immediately
+  await cacheSet(
+    `users_config:${rootFolderName}`,
+    { version: 1, updatedAt: now, users: cleanUsers, _fileId: savedId },
+    60,
+    ['users-config'],
+    true
+  );
+
   return savedId;
 }

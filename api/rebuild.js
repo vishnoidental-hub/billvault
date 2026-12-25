@@ -1,18 +1,13 @@
-// POST /api/rebuild — Rebuilds bills-index.json from Google Drive files
-import { getEnvConfig, verifyPin, getAccessToken, rebuildIndexFromDrive } from './_drive.js';
+// POST /api/rebuild — Rebuilds bills-index.json from Google Drive files (Admin only)
+import { rebuildIndexFromDrive } from './_drive.js';
+import { requireAuth } from './_auth.js';
 
 export async function POST(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
-
-    const token = await getAccessToken();
-    const bills = await rebuildIndexFromDrive(token, cfg.rootFolderName);
+    const bills = await rebuildIndexFromDrive(auth.token, auth.cfg.rootFolderName);
     return Response.json({ count: bills.length, bills });
   } catch (err) {
     console.error('POST /api/rebuild error:', err);

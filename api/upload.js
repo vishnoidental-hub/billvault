@@ -2,9 +2,6 @@
 // Optimized with cached folder hierarchy + client folderId hint (0 folder queries on repeat dates/pages)
 // and automatic 404 self-healing if a cached folder was deleted externally.
 import {
-  getEnvConfig,
-  verifyPin,
-  getAccessToken,
   driveFetch,
   ensureDateFolderHierarchy,
   invalidateHierarchyCache,
@@ -12,6 +9,7 @@ import {
   buildDriveFileName,
   normalizeFirmName
 } from './_drive.js';
+import { requireAuth } from './_auth.js';
 
 const DRIVE_UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
 
@@ -35,19 +33,16 @@ async function resolveUploadHierarchy(token, dateStr, rootFolderName, safeFirm, 
 
 export async function POST(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
-
+    const cfg = auth.cfg;
+    const token = auth.token;
     const contentType = request.headers.get('content-type') || '';
 
     // Mode A: Resumable upload session for large files (> 3.8 MB)
     if (contentType.includes('application/json')) {
-      const [body, token] = await Promise.all([request.json(), getAccessToken()]);
+      const body = await request.json();
       const { bill, originalName, mimeType, fileSize, index = 0, folderId: hintedFolderId, firmId: hintedFirmId } = body;
       if (!bill?.date || !bill?.vendor) {
         return Response.json({ error: 'Bill metadata is required.' }, { status: 400 });
@@ -118,7 +113,7 @@ export async function POST(request) {
     }
 
     // Mode B: Direct multipart/form-data upload through Vercel Function
-    const [form, token] = await Promise.all([request.formData(), getAccessToken()]);
+    const form = await request.formData();
     const file = form.get('file');
     if (!file || typeof file === 'string') {
       return Response.json({ error: 'Missing file in form data.' }, { status: 400 });

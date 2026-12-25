@@ -1,6 +1,6 @@
 // BillVault Configuration & Helpers (with cached Intl formatters for fast list rendering)
 
-export const APP_VERSION = '2.2.0';
+export const APP_VERSION = '2.3.0';
 
 export const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',

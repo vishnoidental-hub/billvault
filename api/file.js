@@ -1,17 +1,13 @@
-// GET /api/file?id=<driveFileId> — Streams receipt file from global Google Drive
-import { getEnvConfig, verifyPin, getAccessToken, driveFetch } from './_drive.js';
+// GET /api/file?id=<driveFileId> — Streams receipt file from global Google Drive (Admin & User)
+import { driveFetch } from './_drive.js';
+import { requireAuth } from './_auth.js';
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 
 export async function GET(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
-
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
+    const auth = await requireAuth(request);
+    if (!auth.ok) return auth.response;
 
     const url = new URL(request.url);
     const fileId = (url.searchParams.get('id') || '').trim();
@@ -23,7 +19,7 @@ export async function GET(request) {
       return Response.json({ error: 'Invalid file id.' }, { status: 400 });
     }
 
-    const token = await getAccessToken();
+    const token = auth.token;
     const driveRes = await driveFetch(token, `${DRIVE_API}/files/${fileId}?alt=media`);
 
     if (!driveRes.ok) {
@@ -34,9 +30,9 @@ export async function GET(request) {
 
     const headers = new Headers();
     headers.set('Content-Type', driveRes.headers.get('content-type') || mimeHint || 'application/octet-stream');
-    // Drive file IDs are immutable attachments; allow private browser HTTP cache for instant repeat previews
-    headers.set('Cache-Control', 'private, max-age=31536000, immutable');
-    headers.set('Vary', 'x-billvault-pin');
+    // Do not persist authenticated receipt files in browser HTTP cache across user sign-outs
+    headers.set('Cache-Control', 'private, no-store');
+    headers.set('Vary', 'Cookie');
     const safeName = fileName.replace(/["\r\n]/g, '');
     headers.set('Content-Disposition', `${download ? 'attachment' : 'inline'}; filename="${safeName}"`);
 

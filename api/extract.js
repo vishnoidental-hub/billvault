@@ -3,14 +3,12 @@
 // ordering, bounded Gemini 3 thinkingLevel, compact schema (no discarded CoT fields), and
 // cached working-model selection with automatic parameter fallback.
 import {
-  getEnvConfig,
-  verifyPin,
-  getAccessToken,
   resolveGeminiConfig,
   getCachedWorkingModel,
   setCachedWorkingModel,
   normalizeFirmName
 } from './_drive.js';
+import { requireAuth } from './_auth.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -189,16 +187,16 @@ async function callGeminiModel(apiKey, modelId, contents, precisionMode) {
 export async function POST(request) {
   const startedAt = Date.now();
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
+    const cfg = auth.cfg;
 
     // Parse multipart upload & resolve cached AI config in parallel (0 Drive round-trips on cache hit!)
     const [form, resolved] = await Promise.all([
       request.formData(),
       resolveGeminiConfig(
-        cfg.isConfigured ? () => getAccessToken() : null,
+        () => Promise.resolve(auth.token),
         cfg.rootFolderName
       )
     ]);

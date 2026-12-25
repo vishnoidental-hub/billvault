@@ -1,13 +1,11 @@
-// GET / POST /api/ai-config — Save & verify global Gemini API key in private server-side Google Drive config
+// GET / POST /api/ai-config — Save & verify global Gemini API key in private server-side Google Drive config (Admin only)
 // Takes effect immediately across all devices without needing a Vercel redeploy!
 import {
-  getEnvConfig,
-  verifyPin,
-  getAccessToken,
   loadServerAiConfig,
   saveServerAiConfig,
   getEnvGeminiKey
 } from './_drive.js';
+import { requireAuth } from './_auth.js';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
 
@@ -64,21 +62,11 @@ async function verifyGeminiKey(apiKey, precisionMode = 'high') {
 
 export async function GET(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
     const envKey = getEnvGeminiKey();
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({
-        configured: Boolean(envKey),
-        source: envKey ? 'vercel_env' : 'none',
-        precisionMode: 'high'
-      });
-    }
-
-    const token = await getAccessToken();
-    const saved = await loadServerAiConfig(token, cfg.rootFolderName);
+    const saved = await loadServerAiConfig(auth.token, auth.cfg.rootFolderName);
     const hasKey = Boolean(saved?.geminiApiKey || envKey);
     return Response.json({
       configured: hasKey,
@@ -94,19 +82,15 @@ export async function GET(request) {
 
 export async function POST(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
-
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive must be connected first.' }, { status: 503 });
-    }
+    const auth = await requireAuth(request, { role: 'admin' });
+    if (!auth.ok) return auth.response;
 
     const body = await request.json();
     const rawKey = String(body?.apiKey || '').trim();
     const precisionMode = body?.precisionMode === 'pro' ? 'pro' : 'high';
 
-    const token = await getAccessToken();
+    const token = auth.token;
+    const cfg = auth.cfg;
     const existing = await loadServerAiConfig(token, cfg.rootFolderName);
     const keyToUse = rawKey || existing?.geminiApiKey || getEnvGeminiKey();
 

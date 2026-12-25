@@ -1,5 +1,6 @@
-// GET / POST /api/push-config — Manage device Web Push subscriptions & send test alerts
-import { getEnvConfig, verifyPin, getAccessToken, loadBillsIndex, savePushConfig } from './_drive.js';
+// GET / POST /api/push-config — Manage device Web Push subscriptions & send test alerts (Admin & User)
+import { loadBillsIndex, savePushConfig } from './_drive.js';
+import { requireAuth } from './_auth.js';
 import {
   ensurePushConfig,
   getLocalTimeParts,
@@ -10,16 +11,10 @@ import {
 
 export async function GET(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request);
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ configured: false }, { status: 503 });
-    }
-
-    const token = await getAccessToken();
-    const pushConf = await ensurePushConfig(token, cfg.rootFolderName);
+    const pushConf = await ensurePushConfig(auth.token, auth.cfg.rootFolderName);
 
     return Response.json({
       configured: true,
@@ -34,19 +29,15 @@ export async function GET(request) {
 
 export async function POST(request) {
   try {
-    const pin = verifyPin(request);
-    if (!pin.ok) return pin.response;
+    const auth = await requireAuth(request);
+    if (!auth.ok) return auth.response;
 
-    const cfg = getEnvConfig();
-    if (!cfg.isConfigured) {
-      return Response.json({ error: 'Global Google Drive is not configured.' }, { status: 503 });
-    }
-
+    const cfg = auth.cfg;
+    const token = auth.token;
     const body = await request.json();
     const action = body?.action || 'subscribe';
     const subscription = body?.subscription;
 
-    const token = await getAccessToken();
     const pushConf = await ensurePushConfig(token, cfg.rootFolderName);
 
     if (action === 'subscribe') {
@@ -57,6 +48,8 @@ export async function POST(request) {
       const entry = {
         endpoint: subscription.endpoint,
         keys: subscription.keys,
+        userId: auth.user.id,
+        username: auth.user.username,
         deviceLabel: String(body?.deviceLabel || 'Device').slice(0, 80),
         updatedAt: new Date().toISOString()
       };

@@ -21,8 +21,14 @@ BillVault is a Progressive Web App (PWA) hosted on Vercel that connects **global
    - `GOOGLE_CLIENT_ID`
    - `GOOGLE_CLIENT_SECRET`
    - *(Optional)* `DRIVE_ROOT_FOLDER` (default: `Bills`)
-   - *(Optional)* `APP_PIN` (optional clinic passcode, remembered per device)
+   - *(Optional)* `APP_PIN` (optional one-time passcode required only when creating the very first Admin account)
 3. Redeploy on Vercel.
 4. Visit `https://<your-app>.vercel.app/api/auth/start` **once**, sign in with your Google Drive account, and copy the displayed `GOOGLE_REFRESH_TOKEN`.
 5. Add `GOOGLE_REFRESH_TOKEN` to **Vercel → Settings → Environment Variables** and click **Redeploy**.
 6. *(Recommended)* In **Google Cloud Console → Google Auth Platform → Audience**, click **Publish App** so the refresh token never expires after 7 days.
+
+## Multi-User Roles (Admin & View-Only User)
+
+- On first visit after connecting Google Drive, BillVault prompts you to create the initial **Admin** account (stored securely in `Bills/billvault-users.json` with salted `scrypt` password hashes and signed `HttpOnly` session cookies — no external database needed).
+- **Admin**: Full access — scan/add bills, edit bills, mark paid/unpaid, delete bills, configure Drive/AI, and create/edit/disable/delete user accounts under **Users**.
+- **User (View-Only)**: Strictly read-only — browse Overview, Date Folders, Firm Folders, and All Bills, preview/download receipt images & PDFs, export CSV, enable due-bill push notifications, and change their own password. All write/delete/admin endpoints reject non-Admin sessions server-side with `403 Forbidden`.

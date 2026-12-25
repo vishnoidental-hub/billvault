@@ -1,7 +1,7 @@
 // High-Speed, High-Precision AI Vision Bill Scanner (Gemini 3.8 Flash / Gemini 3.1 Pro)
 // Shrinks bulky 12-48MP camera photos down to razor-sharp ~1600px JPEG (~150-300 KB) using
 // hardware-accelerated createImageBitmap so uploads & Gemini Vision token prefill run 5-10x faster.
-import { getTodayISO, loadSavedPin } from './config.js';
+import { getTodayISO } from './config.js';
 
 /**
  * Hardware-accelerated image resize & JPEG compression helper.
@@ -135,13 +135,9 @@ export async function scanBillFile(file, defaultCurrency = 'INR', onStatus = nul
   form.append('todayISO', todayISO);
   form.append('existingFirms', JSON.stringify(existingFirms || []));
 
-  const headers = {};
-  const pin = loadSavedPin();
-  if (pin) headers['x-billvault-pin'] = pin;
-
   const res = await fetch('/api/extract', {
     method: 'POST',
-    headers,
+    credentials: 'same-origin',
     body: form
   });
 

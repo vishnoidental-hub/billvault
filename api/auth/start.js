@@ -1,5 +1,6 @@
 // GET /api/auth/start — One-time admin helper to generate a global GOOGLE_REFRESH_TOKEN
-import { getEnvConfig, verifyPin } from '../_drive.js';
+import { getEnvConfig } from '../_drive.js';
+import { resolveAuthContext } from '../_auth.js';
 
 const SCOPES = [
   'https://www.googleapis.com/auth/drive.file',
@@ -13,22 +14,29 @@ export async function GET(request) {
     const url = new URL(request.url);
     const force = url.searchParams.get('force') === '1';
 
-    // Once globally configured, require PIN (if set) or ?force=1 so random users aren't sent to OAuth
-    if (cfg.isConfigured && !force) {
-      return new Response(
-        `<!doctype html><html><body style="font-family:system-ui;max-width:600px;margin:48px auto;padding:0 20px;line-height:1.6;">
-          <h2>Global Google Drive is already configured</h2>
-          <p>BillVault already has a global <code>GOOGLE_REFRESH_TOKEN</code> active. All devices connect automatically.</p>
-          <p><a href="/">← Back to BillVault</a> &nbsp;|&nbsp; <a href="/api/auth/start?force=1">Re-generate Refresh Token</a></p>
-        </body></html>`,
-        { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
-      );
-    }
+    // Once globally configured, require Admin session (when users exist) and ?force=1 so random users aren't sent to OAuth
+    if (cfg.isConfigured) {
+      const ctx = await resolveAuthContext(request).catch(() => null);
+      if (ctx && !ctx.needsSetup && (!ctx.authenticated || ctx.user?.role !== 'admin')) {
+        return new Response(
+          `<!doctype html><html><body style="font-family:system-ui;max-width:600px;margin:48px auto;padding:0 20px;line-height:1.6;">
+            <h2>Admin Sign-In Required</h2>
+            <p>Only a signed-in BillVault Admin can manage the global Google Drive OAuth token.</p>
+            <p><a href="/">← Back to BillVault</a></p>
+          </body></html>`,
+          { status: 401, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+        );
+      }
 
-    if (cfg.isConfigured && cfg.appPin) {
-      const pin = verifyPin(request);
-      if (!pin.ok) {
-        return new Response('Unauthorized: Passcode required to re-generate token.', { status: 401 });
+      if (!force) {
+        return new Response(
+          `<!doctype html><html><body style="font-family:system-ui;max-width:600px;margin:48px auto;padding:0 20px;line-height:1.6;">
+            <h2>Global Google Drive is already configured</h2>
+            <p>BillVault already has a global <code>GOOGLE_REFRESH_TOKEN</code> active. All devices connect automatically.</p>
+            <p><a href="/">← Back to BillVault</a> &nbsp;|&nbsp; <a href="/api/auth/start?force=1">Re-generate Refresh Token</a></p>
+          </body></html>`,
+          { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }
+        );
       }
     }
 
